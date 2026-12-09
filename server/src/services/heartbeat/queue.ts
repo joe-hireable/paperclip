@@ -154,6 +154,7 @@ import {
   isThrottleCandidateIssueRewake,
 } from "../issue-rewake-throttle.js";
 import { logActivity } from "../activity-log.js";
+import { assertHostMemoryHeadroom } from "./host-memory-guard.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../issue-dependency-wakeups.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
@@ -2118,6 +2119,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         policy.maxConcurrentRuns - runningCount,
       );
       if (availableSlots <= 0) return [];
+
+      if (!assertHostMemoryHeadroom(logger)) return [];
 
       const queuedRuns = await db
         .select()
