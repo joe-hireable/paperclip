@@ -40,7 +40,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     const id = randomUUID();
     await db.insert(agents).values({
       id, companyId, name: "Test agent", adapterType: "claude_local",
-      status: "idle", heartbeatEnabled: true, lifecycleState: "ready", lifecycleVersion: 1,
+      status: "idle", lifecycleState: "ready", lifecycleVersion: 1,
     });
     return id;
   }
