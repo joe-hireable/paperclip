@@ -191,6 +191,14 @@ const pendingCleanupAttemptsInFlight = new Set<string>();
 // Escalate and slow cleanup after this many attempts; never abandon a live lease.
 const PENDING_CLEANUP_SWEEP_ATTEMPT_CAP = 5;
 
+// SSH leases with no provider teardown are settled as abandoned after this
+// many escalated sweep passes (counted separately from the capped backoff
+// exponent). The capped attempt counter oscillates at the cap; this counter
+// increments on every escalated pass regardless.
+const SSH_LEASE_ABANDON_ESCALATED_PASSES = 3;
+
+const SSH_ABANDON_ATTEMPTS_KEY = "sshAbandonAttempts";
+
 // The reaper stores its retry state under these keys in the lease metadata.
 const PENDING_CLEANUP_ATTEMPTS_METADATA_KEY = "pendingCleanupRetryAttempts";
 
@@ -1872,8 +1880,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const escalated = attempts + 1 >= PENDING_CLEANUP_SWEEP_ATTEMPT_CAP || providerStopFailure?.terminal === true;
       if (escalated) {
         capped += 1;
-        // Warn once, then continue automatic cleanup with backoff. The atomic claim
-        // keeps the warning to one log line even when two sweeps overlap.
         if (metadata[PENDING_CLEANUP_CAP_WARNED_METADATA_KEY] !== true) {
           const warned = await claimPendingCleanupCapWarning(row.id, providerStopFailure?.terminal === true);
           if (warned) {
@@ -1882,6 +1888,52 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                 ...(providerStopFailure?.terminal ? { providerStopFailure: providerStopFailure.reason } : {}) },
               "environment lease needs operator attention; automatic cleanup continues with backoff",
             );
+          }
+        }
+        // SSH leases with no teardown path: increment a separate abandon
+        // counter (uncapped) on each escalated pass. The capped attempt
+        // counter oscillates at the cap; this counter tracks real passes.
+        if (lease.provider === "ssh") {
+          const priorAbandonAttempts = typeof metadata[SSH_ABANDON_ATTEMPTS_KEY] === "number"
+            && Number.isFinite(metadata[SSH_ABANDON_ATTEMPTS_KEY] as number) ? metadata[SSH_ABANDON_ATTEMPTS_KEY] as number : 0;
+          const abandonAttempts = priorAbandonAttempts + 1;
+          if (abandonAttempts >= SSH_LEASE_ABANDON_ESCALATED_PASSES) {
+            const settled = await db.update(environmentLeases).set({
+              status: "retained",
+              cleanupStatus: "abandoned",
+              failureReason: "ssh_lease_cleanup_abandoned",
+              releasedAt: new Date(),
+              metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
+                pendingCleanupInFlight: false,
+                [SSH_ABANDON_ATTEMPTS_KEY]: abandonAttempts,
+                abandonedAt: new Date().toISOString(),
+                abandonReason: "ssh_cleanup_exhausted",
+              })}::jsonb`,
+              updatedAt: new Date(),
+            }).where(and(
+              eq(environmentLeases.id, lease.id),
+              eq(environmentLeases.status, "pending_cleanup"),
+              sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${claimed}`,
+            )).returning({ id: environmentLeases.id });
+            if (settled.length > 0) {
+              destroyed += 1;
+              logger.warn(
+                { leaseId: row.id, environmentId: row.environmentId, provider: lease.provider,
+                  abandonAttempts, cappedAttempts: attempts + 1 },
+                "SSH environment lease abandoned after exhausting cleanup retries; remote data preserved",
+              );
+              continue;
+            }
+          } else {
+            // Persist the abandon counter for the next pass.
+            await db.update(environmentLeases).set({
+              metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
+                [SSH_ABANDON_ATTEMPTS_KEY]: abandonAttempts,
+              })}::jsonb`,
+            }).where(and(
+              eq(environmentLeases.id, lease.id),
+              sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${claimed}`,
+            ));
           }
         }
       }

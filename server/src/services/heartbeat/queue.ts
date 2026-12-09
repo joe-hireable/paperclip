@@ -154,6 +154,8 @@ import {
   isThrottleCandidateIssueRewake,
 } from "../issue-rewake-throttle.js";
 import { logActivity } from "../activity-log.js";
+import { assertHostMemoryHeadroom } from "./host-memory-guard.js";
+import { logSkippedWakeActivity } from "./skipped-wake-activity.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../issue-dependency-wakeups.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
@@ -2119,6 +2121,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       );
       if (availableSlots <= 0) return [];
 
+      if (!assertHostMemoryHeadroom(logger)) return [];
+
       const queuedRuns = await db
         .select()
         .from(heartbeatRuns)
@@ -2903,10 +2907,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     if (source === "timer" && !policy.enabled) {
       await writeSkippedRequest("heartbeat.disabled", {}, { enabled: false });
+      if (issueId) await logSkippedWakeActivity(db, agent.companyId, agentId, issueId, "heartbeat.disabled", source, triggerDetail);
       return null;
     }
     if (source !== "timer" && !policy.wakeOnDemand) {
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });
+      if (issueId) await logSkippedWakeActivity(db, agent.companyId, agentId, issueId, "heartbeat.wakeOnDemand.disabled", source, triggerDetail);
       return null;
     }
 
