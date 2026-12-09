@@ -45,8 +45,11 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         }
         if (!operation.hostComplete) {
           if (!await runStep("renew", () => store.renew(agent, owner, new Date()))) continue;
-          if (await runStep("host", () => driver.runHost(agent)) === "pending") {
-            if (!await runStep("defer", () => store.defer(agent, owner, null, new Date()))) continue;
+          const hostResult = await runStep("host", () => driver.runHost(agent));
+          const hostPending = hostResult === "pending" || (typeof hostResult === "object" && hostResult?.status === "pending");
+          if (hostPending) {
+            const pendingReason = typeof hostResult === "object" ? hostResult.reason : undefined;
+            if (!await runStep("defer", () => store.defer(agent, owner, null, new Date(), pendingReason ? { pendingReason } : undefined))) continue;
             return;
           }
           if (!await runStep("complete_host", () => store.completeHost(agent, owner))) continue;
