@@ -154,6 +154,7 @@ import {
   isThrottleCandidateIssueRewake,
 } from "../issue-rewake-throttle.js";
 import { logActivity } from "../activity-log.js";
+import { logSkippedWakeActivity } from "./skipped-wake-activity.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../issue-dependency-wakeups.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
@@ -2654,29 +2655,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
     };
 
-    const skippedWakeActivityDedup = new Set<string>();
-    const logSkippedWakeActivity = async (
-      companyId: string, skippedAgentId: string, skippedIssueId: string, skipReason: string,
-    ) => {
-      const hourKey = `${skippedIssueId}:${skipReason}:${new Date().toISOString().slice(0, 13)}`;
-      if (skippedWakeActivityDedup.has(hourKey)) return;
-      const [recent] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
-        eq(activityLog.companyId, companyId),
-        eq(activityLog.entityType, "issue"),
-        eq(activityLog.entityId, skippedIssueId),
-        eq(activityLog.action, "issue.wake_skipped"),
-        sql`${activityLog.details}->>'skipReason' = ${skipReason}`,
-        sql`${activityLog.createdAt} >= now() - interval '1 hour'`,
-      )).limit(1);
-      if (recent) { skippedWakeActivityDedup.add(hourKey); return; }
-      await logActivity(db, {
-        companyId, actorType: "system", actorId: "system", agentId: skippedAgentId, runId: null,
-        action: "issue.wake_skipped", entityType: "issue", entityId: skippedIssueId,
-        details: { skipReason, source, triggerDetail },
-      });
-      skippedWakeActivityDedup.add(hourKey);
-    };
-
     const schedulingSuppression = await getSchedulingSuppression();
     // A task drain holds ADMISSION, not the request. The drain is a
     // process-local pre-restart hold, so a wake that arrives while it is
@@ -2926,12 +2904,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     if (source === "timer" && !policy.enabled) {
       await writeSkippedRequest("heartbeat.disabled", {}, { enabled: false });
-      if (issueId) await logSkippedWakeActivity(agent.companyId, agentId, issueId, "heartbeat.disabled");
+      if (issueId) await logSkippedWakeActivity(db, agent.companyId, agentId, issueId, "heartbeat.disabled", source, triggerDetail);
       return null;
     }
     if (source !== "timer" && !policy.wakeOnDemand) {
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled", {}, { wakeOnDemand: false });
-      if (issueId) await logSkippedWakeActivity(agent.companyId, agentId, issueId, "heartbeat.wakeOnDemand.disabled");
+      if (issueId) await logSkippedWakeActivity(db, agent.companyId, agentId, issueId, "heartbeat.wakeOnDemand.disabled", source, triggerDetail);
       return null;
     }
 
