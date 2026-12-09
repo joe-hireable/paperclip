@@ -6,6 +6,11 @@ import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
 
+/** Returns the reason executions cannot be considered stopped, or null when all stopped. */
+export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Promise<string | null> {
+  return await agentExecutionsHaveStopped(db, agentIds) ? null : "environment_lease_unreleased";
+}
+
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
   return !await agentExecutionStopBlocker(db, agentIds);
