@@ -1334,6 +1334,54 @@ export function registerIssueCommands(program: Command): void {
         }
       }),
   );
+
+  addCommonClientOptions(
+    issue
+      .command("usage")
+      .description("Show usage roll-up for an issue and its descendants (tokens, cost, runs, model calls, compactions, review rounds)")
+      .argument("<issueId>", "Issue ID or identifier")
+      .action(async (issueId: string, opts: BaseClientOptions) => {
+        try {
+          const ctx = resolveCommandContext(opts);
+          const rollup = await ctx.api.get(apiPath`/api/issues/${issueId}/usage-rollup`);
+          printOutput(rollup, { json: ctx.json });
+        } catch (err) {
+          handleCommandError(err);
+        }
+      }),
+  );
+
+  addCommonClientOptions(
+    issue
+      .command("context-usage")
+      .description("Show context-window usage for the current agent session on an issue")
+      .argument("<issueId>", "Issue ID or identifier")
+      .action(async (issueId: string, opts: BaseClientOptions) => {
+        try {
+          const ctx = resolveCommandContext(opts);
+          const usage = await ctx.api.get(apiPath`/api/issues/${issueId}/context-usage`);
+          printOutput(usage, { json: ctx.json });
+        } catch (err) {
+          handleCommandError(err);
+        }
+      }),
+  );
+
+  addCommonClientOptions(
+    issue
+      .command("diagnostics:wakes")
+      .description("Show wake diagnostics for an issue (skipped/deferred wakes, reasons)")
+      .argument("<issueId>", "Issue ID or identifier")
+      .action(async (issueId: string, opts: BaseClientOptions) => {
+        try {
+          const ctx = resolveCommandContext(opts);
+          const diag = await ctx.api.get(apiPath`/api/issues/${issueId}/diagnostics/wakes`);
+          printOutput(diag, { json: ctx.json });
+        } catch (err) {
+          handleCommandError(err);
+        }
+      }),
+  );
 }
 
 function parseCsv(value: string | undefined): string[] {
