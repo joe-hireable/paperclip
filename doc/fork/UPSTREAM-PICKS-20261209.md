@@ -19,7 +19,7 @@ Fork base: `1f587eb83b` (joe-hireable/paperclip).
 | CLI context-usage | `paperclipai issue context-usage <id>` — existing endpoint, missing CLI wrapper. | `harness/lane-usage-rollup` |
 | CLI wake diagnostics | `paperclipai issue diagnostics:wakes <id>` — existing endpoint, missing CLI wrapper. | `harness/lane-usage-rollup` |
 | Skipped-wake visibility | `issue.wake_skipped` activity entry when a wake is dropped because wakeOnDemand or heartbeat is disabled, de-duped per issue+reason per hour. | `harness/skipped-wake-visibility` |
-| SSH lease abandonment | SSH `pending_cleanup` leases that exhaust 10 retries are marked `abandoned` so the agent's pause can complete. Remote data is never deleted. Refs upstream #17291, #15120. | `harness/ssh-lease-cleanup` |
+| SSH lease abandonment | SSH `pending_cleanup` leases are marked `abandoned` after 3 escalated passes past the backoff cap, so the agent's pause can complete. Remote data is never deleted. Refs upstream #17291, #15120. | `harness/ssh-lease-cleanup` |
 | Host memory guard | Opt-in `PAPERCLIP_MIN_AVAILABLE_MEMORY_MB` env var. When free memory is below the floor, queued runs wait instead of starting. Reads `/proc/meminfo` MemAvailable with `os.freemem()` fallback. | `harness/low-memory-guard` |
 
 ## Recommended but not ported
@@ -136,10 +136,49 @@ dropdb paperclip_staging
 5. Any `abandoned` SSH leases from the new code remain in the DB as `retained/abandoned`; they are inert records and do not affect the old code's behavior.
 6. **Clean up.** Remove the staging worktree: `git worktree remove /opt/paperclip-staging`
 
+### Stuck-pause hold warning
+
+When this branch resolves a stuck pause (for example by abandoning an SSH
+lease), the agent's `pausing` lifecycle completes. If the original manual
+hold was dropped by a `resume` command that arrived while the agent was
+still `pausing`, the completed pause transitions to `resuming` → `ready`
+instead of `paused`. This is a known upstream behavior (findings PR F,
+parked) and is **not changed by this branch**.
+
+Before switching to this branch, check every agent whose lifecycle is
+stuck in `pausing`:
+
+```sql
+SELECT id, name, lifecycle_state, lifecycle_holds, lifecycle_error
+FROM agents WHERE lifecycle_state = 'pausing';
+```
+
+If `lifecycle_holds` is empty (`[]`), the agent will end up `ready`
+(running) once its pause completes. To keep it paused, re-issue a pause
+hold before switching:
+
+- **API:** `POST /api/agents/:id/pause` with reason `"manual"` — this
+  pushes a `"manual"` hold into `lifecycle_holds`
+  (`server/src/modules/agent-lifecycle/adapters/postgres.ts`, line 55:
+  `if (command === "pause") holds = [...new Set([...holds, reason])]`).
+- **UI:** the Pause button on the agent detail page.
+- **Direct SQL** (last resort):
+  ```sql
+  UPDATE agents
+  SET lifecycle_holds = lifecycle_holds || '"manual"'::jsonb
+  WHERE id = '<agent-id>'
+    AND lifecycle_state = 'pausing'
+    AND NOT lifecycle_holds @> '"manual"'::jsonb;
+  ```
+
+After switching, confirm the agent is `paused` (not `ready`) with
+`GET /api/agents/:id`. If it went to `ready`, pause it again through the
+API or UI.
+
 ### Risks
 
 - The `legacyBeforeDispatch` proof admits cancelled runs that the old code kept blocked. Guards: requires expired controller-boot-id from a different server boot, no execution evidence, no active leases. The same upstream proof has been in production since December 5.
-- The lifecycle backoff changes retry timing from constant 2s to 2s→60s exponential. A legitimate short-lived blocker still sees the first retry at 2s. A blocker that takes 5–30s sees retries at 2s, ~3s, ~4.5s, etc.
-- The SSH lease abandonment marks a lease as `abandoned` after 10 failed cleanup attempts. If the SSH host becomes reachable later, the lease will not be retried automatically. Remote workspace data is preserved.
+- The lifecycle backoff changes retry timing from constant 2s to 2s→60s exponential. A legitimate short-lived blocker still sees the first retry at 2s.
+- The SSH lease abandonment marks a lease as `abandoned` after 3 escalated passes past the backoff cap. If the SSH host becomes reachable later, the lease will not be retried automatically. Remote workspace data is preserved.
 - The memory guard is off by default (`PAPERCLIP_MIN_AVAILABLE_MEMORY_MB` unset). When enabled, it only delays run starts; it never kills or pauses running work.
 - The credential-path redaction (#23929) makes log redaction more aggressive. A key like `credentials.oauthClientSecret` now has its value redacted by matching the terminal segment `oauthClientSecret`. False positives are possible only if a non-sensitive key ends with a sensitive name, which is unlikely.
