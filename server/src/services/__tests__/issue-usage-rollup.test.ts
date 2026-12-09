@@ -5,6 +5,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { issueUsageRollup } from "../issue-usage-rollup.js";
+import { issueContextUsage } from "../issue-context-usage.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_USAGE_ROLLUP_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -155,5 +156,22 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(rollup.modelCalls).toBe(0);
     expect(rollup.cacheHitPercent).toBeNull();
     expect(rollup.reviewRounds).toHaveLength(0);
+  });
+
+  it("context-usage returns null when runs have tokens but no context-window report, while usage-rollup returns totals", async () => {
+    const agentId = await createAgent();
+    const rootId = await createIssue();
+    await createRun(agentId, rootId, { inputTokens: 50000, cachedInputTokens: 20000, outputTokens: 10000 });
+    await createRun(agentId, rootId, { inputTokens: 87000, cachedInputTokens: 30000, outputTokens: 15000 });
+
+    await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, rootId));
+    const issue = await db.select().from(issues).where(eq(issues.id, rootId)).then(r => r[0]!);
+
+    const contextUsage = await issueContextUsage(db, companyId, issue);
+    expect(contextUsage).toBeNull();
+
+    const rollup = await issueUsageRollup(db, companyId, rootId);
+    expect(rollup.runCount).toBe(2);
+    expect(rollup.inputTokens).toBe(137000);
   });
 }, 90_000);
