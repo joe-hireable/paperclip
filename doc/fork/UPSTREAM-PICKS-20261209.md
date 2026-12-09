@@ -55,7 +55,9 @@ None introduced. All changes are code-only. No new tables, no schema changes.
 
 ### Build in a separate worktree
 
-Build the new code without touching the live repo:
+Build the new code without touching the live repo. Use low-memory mode
+for the typecheck to stay under ~4 GB instead of the ~10 GB that the
+default parallel typecheck needs:
 
 ```sh
 cd /path/to/live/repo
@@ -63,8 +65,33 @@ git fetch origin
 git worktree add /opt/paperclip-staging harness/integration-20261209
 cd /opt/paperclip-staging
 pnpm install
-pnpm build
+PAPERCLIP_TYPECHECK_LOW_MEMORY=1 node scripts/typecheck-low-memory.mjs
+pnpm --filter @paperclipai/server build
 ```
+
+### Hold agents that must stay stopped
+
+Before the switch, the scheduler is live. Any agent whose stuck pause
+will now complete (for example a stuck SSH lease) will start running
+unless it has an explicit hold. Put a manual hold on every agent that
+must stay stopped and is not already fully paused:
+
+```sh
+# Find agents stuck in pausing:
+curl -s http://localhost:3100/api/agents | \
+  jq '.[] | select(.lifecycleState == "pausing")'
+
+# For each one that must stay stopped:
+curl -X POST http://localhost:3100/api/agents/<id>/pause \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <board-token>' \
+  -d '{"reason": "manual"}'
+```
+
+This pushes a `"manual"` hold into `lifecycle_holds`
+(`server/src/modules/agent-lifecycle/adapters/postgres.ts`, line 55).
+Verify with `GET /api/agents/:id` that `lifecycle_holds` contains
+`"manual"` before proceeding.
 
 ### Verify against a scratch database copy
 
@@ -121,6 +148,10 @@ dropdb paperclip_staging
 3. Pause an agent and confirm it reaches `paused` within 60 seconds (not stuck in `pausing`).
 4. Resume the agent and confirm it reaches `ready`.
 5. If `PAPERCLIP_MIN_AVAILABLE_MEMORY_MB` is set, confirm queued runs wait when memory is low.
+6. A stuck SSH lease settles as abandoned after about 3 escalated sweep
+   passes (each at the 30-minute post-cap retry interval, or immediately
+   after a server restart that resets the in-flight tracking). The agent's
+   pause completes on the next lifecycle tick after the lease settles.
 
 ### Rollback
 
