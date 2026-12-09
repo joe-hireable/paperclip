@@ -42,7 +42,8 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return "controller_lease_active";
     const runLeases = leases.filter(lease => lease.heartbeatRunId === run.id);
     if (runLeases.some(lease => lease.provider && lease.provider !== "local")) {
-      if (run.status === "cancelled" && !runLeases.every(hasRemoteTerminationReceipt)) return "remote_termination_unconfirmed";
+      if (run.status === "cancelled" && !runLeases.every(lease =>
+        hasRemoteTerminationReceipt(lease) || (lease.cleanupStatus === "abandoned" && lease.releasedAt))) return "remote_termination_unconfirmed";
       continue;
     }
     let processAlive = Boolean(run.processPid && !absent(run.processPid));

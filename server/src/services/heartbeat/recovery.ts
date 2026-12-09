@@ -192,9 +192,12 @@ const pendingCleanupAttemptsInFlight = new Set<string>();
 const PENDING_CLEANUP_SWEEP_ATTEMPT_CAP = 5;
 
 // SSH leases with no provider teardown are settled as abandoned after this
-// many failed attempts so the owning agent's pause can complete. Remote data
-// is never deleted; only the lease record is marked so the lifecycle can proceed.
-const SSH_LEASE_ABANDON_THRESHOLD = 10;
+// many escalated sweep passes (counted separately from the capped backoff
+// exponent). The capped attempt counter oscillates at the cap; this counter
+// increments on every escalated pass regardless.
+const SSH_LEASE_ABANDON_ESCALATED_PASSES = 3;
+
+const SSH_ABANDON_ATTEMPTS_KEY = "sshAbandonAttempts";
 
 // The reaper stores its retry state under these keys in the lease metadata.
 const PENDING_CLEANUP_ATTEMPTS_METADATA_KEY = "pendingCleanupRetryAttempts";
@@ -1887,34 +1890,50 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             );
           }
         }
-        // SSH leases with no teardown path are settled as abandoned after the
-        // threshold so the agent's pause/terminate can complete. Remote data
-        // is never deleted; this only unblocks the lifecycle.
-        if (lease.provider === "ssh" && attempts + 1 >= SSH_LEASE_ABANDON_THRESHOLD) {
-          const settled = await db.update(environmentLeases).set({
-            status: "retained",
-            cleanupStatus: "abandoned",
-            failureReason: "ssh_lease_cleanup_abandoned",
-            releasedAt: new Date(),
-            metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
-              pendingCleanupInFlight: false,
-              abandonedAt: new Date().toISOString(),
-              abandonReason: "ssh_cleanup_exhausted",
-              abandonedAfterAttempts: attempts + 1,
-            })}::jsonb`,
-            updatedAt: new Date(),
-          }).where(and(
-            eq(environmentLeases.id, lease.id),
-            eq(environmentLeases.status, "pending_cleanup"),
-            sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${claimed}`,
-          )).returning({ id: environmentLeases.id });
-          if (settled.length > 0) {
-            destroyed += 1;
-            logger.warn(
-              { leaseId: row.id, environmentId: row.environmentId, provider: lease.provider, attempts: attempts + 1 },
-              "SSH environment lease abandoned after exhausting cleanup retries; remote data preserved",
-            );
-            continue;
+        // SSH leases with no teardown path: increment a separate abandon
+        // counter (uncapped) on each escalated pass. The capped attempt
+        // counter oscillates at the cap; this counter tracks real passes.
+        if (lease.provider === "ssh") {
+          const priorAbandonAttempts = typeof metadata[SSH_ABANDON_ATTEMPTS_KEY] === "number"
+            && Number.isFinite(metadata[SSH_ABANDON_ATTEMPTS_KEY] as number) ? metadata[SSH_ABANDON_ATTEMPTS_KEY] as number : 0;
+          const abandonAttempts = priorAbandonAttempts + 1;
+          if (abandonAttempts >= SSH_LEASE_ABANDON_ESCALATED_PASSES) {
+            const settled = await db.update(environmentLeases).set({
+              status: "retained",
+              cleanupStatus: "abandoned",
+              failureReason: "ssh_lease_cleanup_abandoned",
+              releasedAt: new Date(),
+              metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
+                pendingCleanupInFlight: false,
+                [SSH_ABANDON_ATTEMPTS_KEY]: abandonAttempts,
+                abandonedAt: new Date().toISOString(),
+                abandonReason: "ssh_cleanup_exhausted",
+              })}::jsonb`,
+              updatedAt: new Date(),
+            }).where(and(
+              eq(environmentLeases.id, lease.id),
+              eq(environmentLeases.status, "pending_cleanup"),
+              sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${claimed}`,
+            )).returning({ id: environmentLeases.id });
+            if (settled.length > 0) {
+              destroyed += 1;
+              logger.warn(
+                { leaseId: row.id, environmentId: row.environmentId, provider: lease.provider,
+                  abandonAttempts, cappedAttempts: attempts + 1 },
+                "SSH environment lease abandoned after exhausting cleanup retries; remote data preserved",
+              );
+              continue;
+            }
+          } else {
+            // Persist the abandon counter for the next pass.
+            await db.update(environmentLeases).set({
+              metadata: sql`${pendingCleanupMetadataObjectSql()} || ${JSON.stringify({
+                [SSH_ABANDON_ATTEMPTS_KEY]: abandonAttempts,
+              })}::jsonb`,
+            }).where(and(
+              eq(environmentLeases.id, lease.id),
+              sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${claimed}`,
+            ));
           }
         }
       }
