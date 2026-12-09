@@ -57,6 +57,7 @@
     "commander": "^15.0.0",
     "embedded-postgres": "^18.1.0-beta.16",
     "picocolors": "^1.1.1",
+    "postgres": "^3.4.9",
     "zod": "^4.6.6"
   },
   "devDependencies": {
