@@ -20,7 +20,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     inArray(environmentLeases.heartbeatRunId, runIds),
     inArray(sql`${environmentLeases.metadata}->>'agentId'`, agentIds),
   ));
-  if (leases.some(lease => (!lease.releasedAt && !(lease.status === "retained" && lease.cleanupStatus === "success")) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return "environment_lease_unreleased";
+  if (leases.some(lease => (!lease.releasedAt && !(lease.status === "retained" && (lease.cleanupStatus === "success" || lease.cleanupStatus === "abandoned"))) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return "environment_lease_unreleased";
   const coordinators = await db.select().from(nativeRunFinalizations)
     .where(inArray(nativeRunFinalizations.runId, runIds));
   const now = new Date();
