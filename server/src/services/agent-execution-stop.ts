@@ -42,7 +42,8 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return false;
     const runLeases = leases.filter(lease => lease.heartbeatRunId === run.id);
     if (runLeases.some(lease => lease.provider && lease.provider !== "local")) {
-      if (run.status === "cancelled" && !runLeases.every(hasRemoteTerminationReceipt)) return false;
+      if (run.status === "cancelled" && !runLeases.every(lease =>
+        hasRemoteTerminationReceipt(lease) || (lease.cleanupStatus === "abandoned" && lease.releasedAt))) return false;
       continue;
     }
     let processAlive = Boolean(run.processPid && !absent(run.processPid));
