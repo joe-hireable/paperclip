@@ -6,6 +6,11 @@ import { AgentLifecycleConflict, compatibilityStatus, isLifecycleWorkPending, tr
 import type { LifecycleEffects } from "./effects.js";
 import type { LifecycleStore } from "../application/ports.js";
 
+/** Backoff from 2s toward 60s cap for pending lifecycle host steps. */
+export function lifecyclePendingRetryDelayMs(pendingPasses: number): number {
+  return Math.min(60_000, 2_000 * Math.pow(1.5, Math.min(pendingPasses, 20)));
+}
+
 export function assertRootDatabase(db: Db) {
   if ("nestedIndex" in db) throw new AgentLifecycleConflict("Lifecycle commands require the root database connection");
 }
@@ -180,15 +185,29 @@ export function createLifecycleStore(db: Db, effects: LifecycleEffects): Lifecyc
       return rows.length > 0;
     },
     async defer(agent, owner, error, now, options) {
-      const retry: Partial<AgentLifecycleOperation> = options?.retryRequired && agent.lifecycleState === "verifying"
+      const pendingPasses = ((agent.lifecycleOperation as unknown as Record<string, unknown> | null)?.pendingPasses as number | undefined) ?? 0;
+      const pendingReason = options?.pendingReason;
+      let delayMs: number;
+      if (options?.retryRequired && agent.lifecycleState === "verifying") {
+        delayMs = 0;
+      } else if (pendingReason) {
+        delayMs = lifecyclePendingRetryDelayMs(pendingPasses);
+      } else {
+        delayMs = error ? 60_000 : 2_000;
+      }
+      const retry: Partial<AgentLifecycleOperation> & Record<string, unknown> = options?.retryRequired && agent.lifecycleState === "verifying"
         ? { retryRequired: true }
-        : { retryAt: new Date(now.getTime() + (error ? 60_000 : 2_000)).toISOString() };
+        : { retryAt: new Date(now.getTime() + delayMs).toISOString() };
+      if (pendingReason) {
+        retry.pendingReason = pendingReason;
+        retry.pendingPasses = pendingPasses + 1;
+      }
       if (options?.verificationFailures !== undefined && agent.lifecycleState === "verifying") {
         retry.verificationFailures = options.verificationFailures;
       }
       const rows = await db.update(agents).set({
         lifecycleError: error,
-        lifecycleOperation: sql`(${agents.lifecycleOperation} - 'leaseOwner' - 'leaseUntil' - 'retryAt' - 'retryRequired')
+        lifecycleOperation: sql`(${agents.lifecycleOperation} - 'leaseOwner' - 'leaseUntil' - 'retryAt' - 'retryRequired' - 'pendingReason' - 'pendingPasses')
           || ${JSON.stringify(retry)}::jsonb`,
         updatedAt: now,
       }).where(and(eq(agents.id, agent.id), eq(agents.lifecycleVersion, agent.lifecycleVersion),
