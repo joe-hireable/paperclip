@@ -2739,20 +2739,32 @@ function sessionConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: strin
     });
   }
   if (prepared.fastMode) {
-    // Codex fast mode is pre-seeded via CODEX_CONFIG at startup, but the
-    // codex-acp server resolves the per-turn serviceTier from its own
-    // sessionState.fastModeEnabled flag.  Without an explicit set_config_option
-    // call that flag can be false (e.g. when the model metadata omits the
-    // "fast" speed tier or the resume response does not carry
-    // serviceTier:"fast"), causing turn/start to send serviceTier:null and
-    // reset the tier from "priority" back to "default".  Setting the config
-    // option here is safe for every agent and keeps the two layers in sync.
-    options.push(
-      { key: "service_tier", value: "fast" },
-      { key: "features.fast_mode", value: "true" },
-    );
+    if (prepared.acpxAgent === "codex") {
+      // Codex fast mode is pre-seeded via CODEX_CONFIG at startup, but the
+      // codex-acp server resolves the per-turn serviceTier from its own
+      // sessionState.fastModeEnabled flag.  Without an explicit
+      // set_config_option call that flag can be false (e.g. when the model
+      // metadata omits the "fast" speed tier or the resume response does not
+      // carry serviceTier:"fast"), causing turn/start to send
+      // serviceTier:null and reset the tier from "priority" to "default".
+      // codex-acp 1.6.x advertises the config option as "fast-mode" with
+      // accepted values "on"/"off" (or boolean); "service_tier" and
+      // "features.fast_mode" are not in its advertised set.
+      options.push({ key: "fast-mode", value: "on" });
+    } else {
+      options.push(
+        { key: "service_tier", value: "fast" },
+        { key: "features.fast_mode", value: "true" },
+      );
+    }
   }
   return options;
+}
+
+function isUnsupportedConfigOptionError(err: unknown): boolean {
+  if (isAcpRuntimeError(err) && (err as { code?: string }).code === "ACP_BACKEND_UNSUPPORTED_CONTROL") return true;
+  if (err instanceof Error && err.name === "AcpRuntimeError" && (err as { code?: string }).code === "ACP_BACKEND_UNSUPPORTED_CONTROL") return true;
+  return false;
 }
 
 async function applySessionConfigOptions(input: {
@@ -2770,15 +2782,26 @@ async function applySessionConfigOptions(input: {
     throw new Error(message);
   }
   for (const option of options) {
-    await input.runtime.setConfigOption({
-      handle: input.handle,
-      key: option.key,
-      value: option.value,
-    });
-    await input.onLog(
-      "stdout",
-      `[paperclip] Applied ACPX ${input.prepared.acpxAgent} config ${option.key}=${option.value}\n`,
-    );
+    try {
+      await input.runtime.setConfigOption({
+        handle: input.handle,
+        key: option.key,
+        value: option.value,
+      });
+      await input.onLog(
+        "stdout",
+        `[paperclip] Applied ACPX ${input.prepared.acpxAgent} config ${option.key}=${option.value}\n`,
+      );
+    } catch (err) {
+      if (isUnsupportedConfigOptionError(err)) {
+        await input.onLog(
+          "stderr",
+          `[paperclip] Skipped unsupported ACPX ${input.prepared.acpxAgent} config ${option.key}: ${(err as Error).message}\n`,
+        );
+        continue;
+      }
+      throw err;
+    }
   }
 }
 

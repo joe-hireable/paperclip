@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRuntimeStore, type AcpRuntimeOptions, type AcpSessionRecord, type AcpSessionStore } from "acpx/runtime";
+import { AcpRuntimeError, createRuntimeStore, type AcpRuntimeOptions, type AcpSessionRecord, type AcpSessionStore } from "acpx/runtime";
 import type { AdapterExecutionContext, AdapterRuntimeMcpAccess } from "@paperclipai/adapter-utils";
 import {
   DEFAULT_REMOTE_SANDBOX_ADAPTER_TIMEOUT_SEC,
@@ -150,6 +150,7 @@ function buildRuntime(
   onSetConfigOption?: (input: { key: string; value: string }) => void,
   onEnsureSession?: (input: Record<string, unknown>) => void,
   onStartTurn?: (input: Record<string, unknown>) => void,
+  setConfigOptionReject?: { keys: string[]; code: string; message: string },
 ) {
   return {
     ensureSession: async (input: Record<string, unknown>) => {
@@ -171,6 +172,12 @@ function buildRuntime(
       };
     },
     setConfigOption: async (input: { key: string; value: string }) => {
+      if (setConfigOptionReject && setConfigOptionReject.keys.includes(input.key)) {
+        throw new AcpRuntimeError(
+          setConfigOptionReject.code as never,
+          setConfigOptionReject.message,
+        );
+      }
       onSetConfigOption?.(input);
     },
     close: async () => {},
@@ -199,6 +206,7 @@ async function runExecutor(
     defaultGeminiTestHome ??= await makeTempRoot();
     config = { ...config, env: { ...configuredEnv, HOME: defaultGeminiTestHome } };
   }
+  const testSetConfigOptionReject = (options.runtime as { setConfigOptionReject?: { keys: string[]; code: string; message: string } } | undefined)?.setConfigOptionReject;
   const runtimeOptions: Record<string, unknown>[] = [];
   const configOptions: Array<{ key: string; value: string }> = [];
   const sessionInputs: Record<string, unknown>[] = [];
@@ -217,6 +225,7 @@ async function runExecutor(
         ({ key, value }) => configOptions.push({ key, value }),
         (input) => sessionInputs.push(input),
         (input) => turnInputs.push(input),
+        testSetConfigOptionReject,
       ) as never;
     },
   });
@@ -676,11 +685,10 @@ describe("shared ACPX engine runtime behavior", () => {
       service_tier: "fast",
       features: { fast_mode: true },
     });
-    // Fast mode is set via CODEX_CONFIG at startup AND via session config to
-    // keep the codex-acp server's per-turn serviceTier in sync.
+    // Fast mode is set via CODEX_CONFIG at startup AND via the codex-acp
+    // "fast-mode" config option to keep the per-turn serviceTier in sync.
     expect(configOptions).toEqual([
-      { key: "service_tier", value: "fast" },
-      { key: "features.fast_mode", value: "true" },
+      { key: "fast-mode", value: "on" },
     ]);
     expect(result.pricingContext).toEqual({ serviceTier: "fast" });
     expect(receipts).toContainEqual(expect.objectContaining({ pricingContext: { serviceTier: "fast" }, complete: true }));
@@ -733,11 +741,10 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(codexConfig.model).toBe(arbitraryModel);
     expect(codexConfig.model_reasoning_effort).toBe("xhigh");
     // Model and effort stay out of session config (not advertised by the
-    // local ACP server), but fast mode IS sent so the codex-acp server's
-    // per-turn serviceTier stays in sync with the startup config.
+    // local ACP server), but the codex-acp "fast-mode" option IS sent so
+    // the per-turn serviceTier stays in sync with the startup config.
     expect(configOptions).toEqual([
-      { key: "service_tier", value: "fast" },
-      { key: "features.fast_mode", value: "true" },
+      { key: "fast-mode", value: "on" },
     ]);
   });
 
@@ -763,7 +770,7 @@ describe("shared ACPX engine runtime behavior", () => {
     });
   });
 
-  it("sends fast-mode session config for Codex so the per-turn serviceTier stays in sync", async () => {
+  it("sends the codex-acp fast-mode config option for Codex so the per-turn serviceTier stays in sync", async () => {
     const { configOptions, meta, result } = await runExecutor({
       agent: "codex",
       model: "gpt-6.3-astra",
@@ -774,8 +781,7 @@ describe("shared ACPX engine runtime behavior", () => {
       service_tier: "fast",
       features: { fast_mode: true },
     });
-    expect(configOptions).toContainEqual({ key: "service_tier", value: "fast" });
-    expect(configOptions).toContainEqual({ key: "features.fast_mode", value: "true" });
+    expect(configOptions).toEqual([{ key: "fast-mode", value: "on" }]);
     expect(result.pricingContext).toEqual({ serviceTier: "fast" });
   });
 
@@ -789,7 +795,29 @@ describe("shared ACPX engine runtime behavior", () => {
       String((meta[0]?.env as Record<string, string>).CODEX_CONFIG ?? "{}"),
     );
     expect(codexConfig.service_tier).toBeUndefined();
-    expect(configOptions.filter((o: { key: string }) => o.key === "service_tier")).toEqual([]);
+    expect(configOptions.filter((o: { key: string }) => o.key === "fast-mode")).toEqual([]);
+  });
+
+  it("skips an unsupported Codex config option with a warning instead of failing the run", async () => {
+    const { configOptions, logs, result } = await runExecutor({
+      agent: "codex",
+      model: "gpt-6.3-astra",
+      fastMode: true,
+    }, {
+      runtime: {
+        setConfigOptionReject: {
+          keys: ["fast-mode"],
+          code: "ACP_BACKEND_UNSUPPORTED_CONTROL",
+          message: "ACP session test does not advertise config option 'fast-mode'. Supported config options: none.",
+        },
+      },
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(configOptions).toEqual([]);
+    expect(logs.some((l: { stream: string; text: string }) =>
+      l.stream === "stderr" && l.text.includes("Skipped unsupported") && l.text.includes("fast-mode"),
+    )).toBe(true);
   });
 
   it("warns when runtime settings replace malformed user CODEX_CONFIG", async () => {
