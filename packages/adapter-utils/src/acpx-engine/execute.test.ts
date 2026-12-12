@@ -671,7 +671,7 @@ describe("shared ACPX engine runtime behavior", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
-  it("sets Codex model and effort through CODEX_CONFIG and applies fast mode in-turn through the active controller", async () => {
+  it("sets Codex model and effort through CODEX_CONFIG and fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE env var", async () => {
     const { configOptions, logs, meta, receipts, result } = await runExecutor({
       agent: "codex",
       model: "gpt-5.6-sol",
@@ -679,20 +679,18 @@ describe("shared ACPX engine runtime behavior", () => {
       fastMode: true,
     });
 
-    expect(JSON.parse(String((meta[0]?.env as Record<string, string>).CODEX_CONFIG))).toMatchObject({
+    const runtimeEnv = meta[0]?.env as Record<string, string>;
+    expect(JSON.parse(String(runtimeEnv.CODEX_CONFIG))).toMatchObject({
       model: "gpt-5.6-sol",
       model_reasoning_effort: "high",
       service_tier: "fast",
       features: { fast_mode: true },
     });
-    // Fast mode is applied in-turn (after startTurn) via the codex-acp
-    // "fast-mode" config option so it reaches the turn's own session.
-    expect(configOptions).toEqual([
-      { key: "fast-mode", value: "on" },
-    ]);
+    expect(runtimeEnv.PAPERCLIP_CODEX_ACP_FAST_MODE).toBe("1");
+    expect(configOptions).toEqual([]);
     expect(logs).toContainEqual({
       stream: "stdout",
-      text: "[paperclip] Applied in-turn ACPX codex config fast-mode=on\n",
+      text: "[paperclip] Codex fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE=1\n",
     });
     expect(result.pricingContext).toEqual({ serviceTier: "fast" });
     expect(receipts).toContainEqual(expect.objectContaining({ pricingContext: { serviceTier: "fast" }, complete: true }));
@@ -744,12 +742,8 @@ describe("shared ACPX engine runtime behavior", () => {
     ) as Record<string, unknown>;
     expect(codexConfig.model).toBe(arbitraryModel);
     expect(codexConfig.model_reasoning_effort).toBe("xhigh");
-    // Model and effort stay out of session config (not advertised by the
-    // local ACP server), but the codex-acp "fast-mode" option IS sent
-    // in-turn so the per-turn serviceTier reaches the turn's own session.
-    expect(configOptions).toEqual([
-      { key: "fast-mode", value: "on" },
-    ]);
+    expect((meta[0]?.env as Record<string, string>).PAPERCLIP_CODEX_ACP_FAST_MODE).toBe("1");
+    expect(configOptions).toEqual([]);
   });
 
   it("merges user CODEX_CONFIG while runtime model settings win", async () => {
@@ -774,7 +768,7 @@ describe("shared ACPX engine runtime behavior", () => {
     });
   });
 
-  it("applies codex-acp fast-mode in-turn for the turn's own session on new and resumed runs", async () => {
+  it("sets PAPERCLIP_CODEX_ACP_FAST_MODE on both new and resumed Codex sessions", async () => {
     const root = await makeTempRoot();
     const stateDir = path.join(root, "state");
     const baseConfig = {
@@ -785,62 +779,63 @@ describe("shared ACPX engine runtime behavior", () => {
     };
     const first = await runExecutor(baseConfig);
 
-    expect(JSON.parse(String((first.meta[0]?.env as Record<string, string>).CODEX_CONFIG))).toMatchObject({
-      service_tier: "fast",
-      features: { fast_mode: true },
-    });
-    expect(first.configOptions).toEqual([{ key: "fast-mode", value: "on" }]);
+    expect((first.meta[0]?.env as Record<string, string>).PAPERCLIP_CODEX_ACP_FAST_MODE).toBe("1");
     expect(first.logs).toContainEqual({
       stream: "stdout",
-      text: "[paperclip] Applied in-turn ACPX codex config fast-mode=on\n",
+      text: "[paperclip] Codex fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE=1\n",
     });
+    expect(first.configOptions).toEqual([]);
     expect(first.result.pricingContext).toEqual({ serviceTier: "fast" });
 
-    // Resumed session: fast-mode must still be applied in-turn.
     const resumed = await runExecutor(baseConfig, {
       runtime: { sessionParams: first.result.sessionParams },
     });
-    expect(resumed.configOptions).toEqual([{ key: "fast-mode", value: "on" }]);
+    expect((resumed.meta[0]?.env as Record<string, string>).PAPERCLIP_CODEX_ACP_FAST_MODE).toBe("1");
     expect(resumed.logs).toContainEqual({
       stream: "stdout",
-      text: "[paperclip] Applied in-turn ACPX codex config fast-mode=on\n",
+      text: "[paperclip] Codex fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE=1\n",
     });
+    expect(resumed.configOptions).toEqual([]);
     expect(resumed.result.pricingContext).toEqual({ serviceTier: "fast" });
   });
 
-  it("omits fast-mode session config for Codex when fastMode is false", async () => {
+  it("omits PAPERCLIP_CODEX_ACP_FAST_MODE when fastMode is false", async () => {
     const { configOptions, meta } = await runExecutor({
       agent: "codex",
       model: "gpt-6.3-astra",
     });
 
-    const codexConfig = JSON.parse(
-      String((meta[0]?.env as Record<string, string>).CODEX_CONFIG ?? "{}"),
-    );
+    const runtimeEnv = meta[0]?.env as Record<string, string>;
+    expect(runtimeEnv.PAPERCLIP_CODEX_ACP_FAST_MODE).toBeUndefined();
+    const codexConfig = JSON.parse(String(runtimeEnv.CODEX_CONFIG ?? "{}"));
     expect(codexConfig.service_tier).toBeUndefined();
-    expect(configOptions.filter((o: { key: string }) => o.key === "fast-mode")).toEqual([]);
+    expect(configOptions).toEqual([]);
   });
 
-  it("skips an unsupported in-turn config option with a warning instead of failing the run", async () => {
-    const { configOptions, logs, result } = await runExecutor({
-      agent: "codex",
-      model: "gpt-6.3-astra",
-      fastMode: true,
-    }, {
-      runtime: {
-        setConfigOptionReject: {
-          keys: ["fast-mode"],
-          code: "ACP_BACKEND_UNSUPPORTED_CONTROL",
-          message: "ACP session test does not advertise config option 'fast-mode'. Supported config options: none.",
-        },
-      },
-    });
+  it("patched codex-acp seeds fastModeEnabled from PAPERCLIP_CODEX_ACP_FAST_MODE even without serviceTier in metadata", async () => {
+    // Verify the patch was applied: the installed codex-acp dist must contain
+    // the env-var fallback at both fastModeEnabled derivation sites.
+    const codexAcpDist = await fs.readFile(
+      require.resolve("@agentclientprotocol/codex-acp/dist/index.js"),
+      "utf8",
+    );
+    const patchedExpression = 'sessionMetadata.currentServiceTier === "fast" || process.env.PAPERCLIP_CODEX_ACP_FAST_MODE === "1"';
+    const occurrences = codexAcpDist.split(patchedExpression).length - 1;
+    expect(occurrences).toBe(2);
 
-    expect(result.exitCode).toBe(0);
-    expect(configOptions).toEqual([]);
-    expect(logs.some((l: { stream: string; text: string }) =>
-      l.stream === "stderr" && l.text.includes("Skipped unsupported") && l.text.includes("fast-mode"),
-    )).toBe(true);
+    // Confirm the expression evaluates correctly when the env var is set.
+    vi.stubEnv("PAPERCLIP_CODEX_ACP_FAST_MODE", "1");
+    try {
+      const resolve = (serviceTier: string | null) =>
+        serviceTier === "fast" || process.env.PAPERCLIP_CODEX_ACP_FAST_MODE === "1";
+      expect(resolve(null)).toBe(true);
+      expect(resolve("default")).toBe(true);
+    } finally { vi.unstubAllEnvs(); }
+    // With env var unset, only serviceTier === "fast" triggers fast mode.
+    const resolveWithout = (serviceTier: string | null) =>
+      serviceTier === "fast" || process.env.PAPERCLIP_CODEX_ACP_FAST_MODE === "1";
+    expect(resolveWithout(null)).toBe(false);
+    expect(resolveWithout("fast")).toBe(true);
   });
 
   it("warns when runtime settings replace malformed user CODEX_CONFIG", async () => {

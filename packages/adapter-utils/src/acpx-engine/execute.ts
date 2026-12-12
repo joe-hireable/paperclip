@@ -2136,6 +2136,10 @@ async function buildRuntime(input: {
       );
     }
     if (codexStartupConfig.value) env.CODEX_CONFIG = codexStartupConfig.value;
+    if (fastMode) {
+      env.PAPERCLIP_CODEX_ACP_FAST_MODE = "1";
+      await input.ctx.onLog("stdout", "[paperclip] Codex fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE=1\n");
+    }
   }
 
   let skillPromptInstructions = "";
@@ -2744,9 +2748,8 @@ function sessionConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: strin
       { key: "features.fast_mode", value: "true" },
     );
   }
-  // Codex fast-mode is applied during the turn via applyInTurnConfigOptions
-  // because the pre-turn setConfigOption path creates an ephemeral control
-  // session whose state is discarded before the turn's own session starts.
+  // Codex fast mode is applied via PAPERCLIP_CODEX_ACP_FAST_MODE=1 env var,
+  // which the patched codex-acp reads at session init to seed fastModeEnabled.
   return options;
 }
 
@@ -2790,58 +2793,6 @@ async function applySessionConfigOptions(input: {
         continue;
       }
       throw err;
-    }
-  }
-}
-
-/**
- * Config options that must be applied through the turn's own session, not
- * through the pre-turn control session.  The pre-turn `setConfigOption` path
- * creates an ephemeral control-session process whose `sessionState` is
- * discarded; the turn's codex-acp instance builds fresh state from the resume
- * response.  Calling `setConfigOption` after `startTurn` routes through the
- * turn's `activeController`, which waits for the session to be ready and sends
- * the RPC on the turn's connection — before the prompt handler reads the state.
- */
-function inTurnConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: string; value: string }> {
-  if (prepared.fastMode && prepared.acpxAgent === "codex") {
-    return [{ key: "fast-mode", value: "on" }];
-  }
-  return [];
-}
-
-async function applyInTurnConfigOptions(input: {
-  runtime: AcpRuntime;
-  handle: AcpRuntimeHandle;
-  prepared: AcpxPreparedRuntime;
-  onLog: AdapterExecutionContext["onLog"];
-}): Promise<void> {
-  const options = inTurnConfigOptions(input.prepared);
-  if (options.length === 0) return;
-  if (!input.runtime.setConfigOption) return;
-  for (const option of options) {
-    try {
-      await input.runtime.setConfigOption({
-        handle: input.handle,
-        key: option.key,
-        value: option.value,
-      });
-      await input.onLog(
-        "stdout",
-        `[paperclip] Applied in-turn ACPX ${input.prepared.acpxAgent} config ${option.key}=${option.value}\n`,
-      );
-    } catch (err) {
-      if (isUnsupportedConfigOptionError(err)) {
-        await input.onLog(
-          "stderr",
-          `[paperclip] Skipped unsupported ACPX ${input.prepared.acpxAgent} config ${option.key}: ${(err as Error).message}\n`,
-        );
-        continue;
-      }
-      await input.onLog(
-        "stderr",
-        `[paperclip] Failed to apply in-turn ACPX ${input.prepared.acpxAgent} config ${option.key}: ${(err as Error).message}\n`,
-      );
     }
   }
 }
@@ -5126,7 +5077,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                   ]
                 : []),
               ...(prepared.requestedThinkingEffort ? [`Requested ACPX thinking effort: ${prepared.requestedThinkingEffort}.`] : []),
-              ...(prepared.fastMode ? ["Requested ACPX Codex fast mode."] : []),
+              ...(prepared.fastMode ? ["Requested ACPX Codex fast mode (PAPERCLIP_CODEX_ACP_FAST_MODE=1)."] : []),
               ...(Array.isArray(prepared.skillsIdentity.commandNotes)
                 ? prepared.skillsIdentity.commandNotes.filter((note): note is string => typeof note === "string")
                 : []),
@@ -5178,17 +5129,6 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           },
         });
         activeTurn = turn;
-        // Apply in-turn config options through the active controller.  The
-        // acpx runtime routes setConfigOption through the turn's controller
-        // which waits for sessionReady, then sends the RPC on the turn's
-        // connection — before the prompt handler reads the session state.
-        // Fire-and-forget: errors are logged, not propagated.
-        void applyInTurnConfigOptions({
-          runtime,
-          handle: sessionHandle,
-          prepared,
-          onLog: ctx.onLog,
-        });
         // A latched sandbox duplex-channel loss otherwise has no way to reach
         // this turn: the bridge only exposes a pull read, and the engine
         // pulls it at the terminal-finalization boundary, which runs only
