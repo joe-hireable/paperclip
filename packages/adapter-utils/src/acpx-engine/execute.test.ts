@@ -671,8 +671,8 @@ describe("shared ACPX engine runtime behavior", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
-  it("sets Codex model and effort through CODEX_CONFIG and fast mode through both CODEX_CONFIG and session config", async () => {
-    const { configOptions, meta, receipts, result } = await runExecutor({
+  it("sets Codex model and effort through CODEX_CONFIG and applies fast mode in-turn through the active controller", async () => {
+    const { configOptions, logs, meta, receipts, result } = await runExecutor({
       agent: "codex",
       model: "gpt-5.6-sol",
       modelReasoningEffort: "high",
@@ -685,11 +685,15 @@ describe("shared ACPX engine runtime behavior", () => {
       service_tier: "fast",
       features: { fast_mode: true },
     });
-    // Fast mode is set via CODEX_CONFIG at startup AND via the codex-acp
-    // "fast-mode" config option to keep the per-turn serviceTier in sync.
+    // Fast mode is applied in-turn (after startTurn) via the codex-acp
+    // "fast-mode" config option so it reaches the turn's own session.
     expect(configOptions).toEqual([
       { key: "fast-mode", value: "on" },
     ]);
+    expect(logs).toContainEqual({
+      stream: "stdout",
+      text: "[paperclip] Applied in-turn ACPX codex config fast-mode=on\n",
+    });
     expect(result.pricingContext).toEqual({ serviceTier: "fast" });
     expect(receipts).toContainEqual(expect.objectContaining({ pricingContext: { serviceTier: "fast" }, complete: true }));
     expect(meta[0]?.commandNotes).toContain(
@@ -741,8 +745,8 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(codexConfig.model).toBe(arbitraryModel);
     expect(codexConfig.model_reasoning_effort).toBe("xhigh");
     // Model and effort stay out of session config (not advertised by the
-    // local ACP server), but the codex-acp "fast-mode" option IS sent so
-    // the per-turn serviceTier stays in sync with the startup config.
+    // local ACP server), but the codex-acp "fast-mode" option IS sent
+    // in-turn so the per-turn serviceTier reaches the turn's own session.
     expect(configOptions).toEqual([
       { key: "fast-mode", value: "on" },
     ]);
@@ -770,19 +774,38 @@ describe("shared ACPX engine runtime behavior", () => {
     });
   });
 
-  it("sends the codex-acp fast-mode config option for Codex so the per-turn serviceTier stays in sync", async () => {
-    const { configOptions, meta, result } = await runExecutor({
-      agent: "codex",
-      model: "gpt-6.3-astra",
-      fastMode: true,
-    });
+  it("applies codex-acp fast-mode in-turn for the turn's own session on new and resumed runs", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const baseConfig = {
+      agent: "codex", model: "gpt-6.3-astra", fastMode: true,
+      stateDir, cwd: root,
+      env: { CODEX_HOME: path.join(root, "codex-home") },
+      paperclipRuntimeSkills: [], paperclipSkillSync: { desiredSkills: [] },
+    };
+    const first = await runExecutor(baseConfig);
 
-    expect(JSON.parse(String((meta[0]?.env as Record<string, string>).CODEX_CONFIG))).toMatchObject({
+    expect(JSON.parse(String((first.meta[0]?.env as Record<string, string>).CODEX_CONFIG))).toMatchObject({
       service_tier: "fast",
       features: { fast_mode: true },
     });
-    expect(configOptions).toEqual([{ key: "fast-mode", value: "on" }]);
-    expect(result.pricingContext).toEqual({ serviceTier: "fast" });
+    expect(first.configOptions).toEqual([{ key: "fast-mode", value: "on" }]);
+    expect(first.logs).toContainEqual({
+      stream: "stdout",
+      text: "[paperclip] Applied in-turn ACPX codex config fast-mode=on\n",
+    });
+    expect(first.result.pricingContext).toEqual({ serviceTier: "fast" });
+
+    // Resumed session: fast-mode must still be applied in-turn.
+    const resumed = await runExecutor(baseConfig, {
+      runtime: { sessionParams: first.result.sessionParams },
+    });
+    expect(resumed.configOptions).toEqual([{ key: "fast-mode", value: "on" }]);
+    expect(resumed.logs).toContainEqual({
+      stream: "stdout",
+      text: "[paperclip] Applied in-turn ACPX codex config fast-mode=on\n",
+    });
+    expect(resumed.result.pricingContext).toEqual({ serviceTier: "fast" });
   });
 
   it("omits fast-mode session config for Codex when fastMode is false", async () => {
@@ -798,7 +821,7 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(configOptions.filter((o: { key: string }) => o.key === "fast-mode")).toEqual([]);
   });
 
-  it("skips an unsupported Codex config option with a warning instead of failing the run", async () => {
+  it("skips an unsupported in-turn config option with a warning instead of failing the run", async () => {
     const { configOptions, logs, result } = await runExecutor({
       agent: "codex",
       model: "gpt-6.3-astra",
