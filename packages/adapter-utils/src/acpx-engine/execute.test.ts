@@ -662,7 +662,7 @@ describe("shared ACPX engine runtime behavior", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
-  it("sets Codex model, effort, and fast mode through CODEX_CONFIG without session config calls", async () => {
+  it("sets Codex model and effort through CODEX_CONFIG and fast mode through both CODEX_CONFIG and session config", async () => {
     const { configOptions, meta, receipts, result } = await runExecutor({
       agent: "codex",
       model: "gpt-5.6-sol",
@@ -676,7 +676,12 @@ describe("shared ACPX engine runtime behavior", () => {
       service_tier: "fast",
       features: { fast_mode: true },
     });
-    expect(configOptions).toEqual([]);
+    // Fast mode is set via CODEX_CONFIG at startup AND via session config to
+    // keep the codex-acp server's per-turn serviceTier in sync.
+    expect(configOptions).toEqual([
+      { key: "service_tier", value: "fast" },
+      { key: "features.fast_mode", value: "true" },
+    ]);
     expect(result.pricingContext).toEqual({ serviceTier: "fast" });
     expect(receipts).toContainEqual(expect.objectContaining({ pricingContext: { serviceTier: "fast" }, complete: true }));
     expect(meta[0]?.commandNotes).toContain(
@@ -727,7 +732,13 @@ describe("shared ACPX engine runtime behavior", () => {
     ) as Record<string, unknown>;
     expect(codexConfig.model).toBe(arbitraryModel);
     expect(codexConfig.model_reasoning_effort).toBe("xhigh");
-    expect(configOptions).toEqual([]);
+    // Model and effort stay out of session config (not advertised by the
+    // local ACP server), but fast mode IS sent so the codex-acp server's
+    // per-turn serviceTier stays in sync with the startup config.
+    expect(configOptions).toEqual([
+      { key: "service_tier", value: "fast" },
+      { key: "features.fast_mode", value: "true" },
+    ]);
   });
 
   it("merges user CODEX_CONFIG while runtime model settings win", async () => {
@@ -750,6 +761,35 @@ describe("shared ACPX engine runtime behavior", () => {
       service_tier: "fast",
       features: { experimental_feature: true, fast_mode: true },
     });
+  });
+
+  it("sends fast-mode session config for Codex so the per-turn serviceTier stays in sync", async () => {
+    const { configOptions, meta, result } = await runExecutor({
+      agent: "codex",
+      model: "gpt-6.3-astra",
+      fastMode: true,
+    });
+
+    expect(JSON.parse(String((meta[0]?.env as Record<string, string>).CODEX_CONFIG))).toMatchObject({
+      service_tier: "fast",
+      features: { fast_mode: true },
+    });
+    expect(configOptions).toContainEqual({ key: "service_tier", value: "fast" });
+    expect(configOptions).toContainEqual({ key: "features.fast_mode", value: "true" });
+    expect(result.pricingContext).toEqual({ serviceTier: "fast" });
+  });
+
+  it("omits fast-mode session config for Codex when fastMode is false", async () => {
+    const { configOptions, meta } = await runExecutor({
+      agent: "codex",
+      model: "gpt-6.3-astra",
+    });
+
+    const codexConfig = JSON.parse(
+      String((meta[0]?.env as Record<string, string>).CODEX_CONFIG ?? "{}"),
+    );
+    expect(codexConfig.service_tier).toBeUndefined();
+    expect(configOptions.filter((o: { key: string }) => o.key === "service_tier")).toEqual([]);
   });
 
   it("warns when runtime settings replace malformed user CODEX_CONFIG", async () => {

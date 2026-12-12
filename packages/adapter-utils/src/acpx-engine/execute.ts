@@ -2738,7 +2738,15 @@ function sessionConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: strin
       value: prepared.requestedThinkingEffort,
     });
   }
-  if (prepared.fastMode && prepared.acpxAgent !== "codex") {
+  if (prepared.fastMode) {
+    // Codex fast mode is pre-seeded via CODEX_CONFIG at startup, but the
+    // codex-acp server resolves the per-turn serviceTier from its own
+    // sessionState.fastModeEnabled flag.  Without an explicit set_config_option
+    // call that flag can be false (e.g. when the model metadata omits the
+    // "fast" speed tier or the resume response does not carry
+    // serviceTier:"fast"), causing turn/start to send serviceTier:null and
+    // reset the tier from "priority" back to "default".  Setting the config
+    // option here is safe for every agent and keeps the two layers in sync.
     options.push(
       { key: "service_tier", value: "fast" },
       { key: "features.fast_mode", value: "true" },
