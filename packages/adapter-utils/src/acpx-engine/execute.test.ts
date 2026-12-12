@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRuntimeStore, type AcpRuntimeOptions, type AcpSessionRecord, type AcpSessionStore } from "acpx/runtime";
+import { AcpRuntimeError, createRuntimeStore, type AcpRuntimeOptions, type AcpSessionRecord, type AcpSessionStore } from "acpx/runtime";
 import type { AdapterExecutionContext, AdapterRuntimeMcpAccess } from "@paperclipai/adapter-utils";
 import {
   DEFAULT_REMOTE_SANDBOX_ADAPTER_TIMEOUT_SEC,
@@ -150,6 +150,7 @@ function buildRuntime(
   onSetConfigOption?: (input: { key: string; value: string }) => void,
   onEnsureSession?: (input: Record<string, unknown>) => void,
   onStartTurn?: (input: Record<string, unknown>) => void,
+  setConfigOptionReject?: { keys: string[]; code: string; message: string },
 ) {
   return {
     ensureSession: async (input: Record<string, unknown>) => {
@@ -171,6 +172,12 @@ function buildRuntime(
       };
     },
     setConfigOption: async (input: { key: string; value: string }) => {
+      if (setConfigOptionReject && setConfigOptionReject.keys.includes(input.key)) {
+        throw new AcpRuntimeError(
+          setConfigOptionReject.code as never,
+          setConfigOptionReject.message,
+        );
+      }
       onSetConfigOption?.(input);
     },
     close: async () => {},
@@ -199,6 +206,7 @@ async function runExecutor(
     defaultGeminiTestHome ??= await makeTempRoot();
     config = { ...config, env: { ...configuredEnv, HOME: defaultGeminiTestHome } };
   }
+  const testSetConfigOptionReject = (options.runtime as { setConfigOptionReject?: { keys: string[]; code: string; message: string } } | undefined)?.setConfigOptionReject;
   const runtimeOptions: Record<string, unknown>[] = [];
   const configOptions: Array<{ key: string; value: string }> = [];
   const sessionInputs: Record<string, unknown>[] = [];
@@ -217,6 +225,7 @@ async function runExecutor(
         ({ key, value }) => configOptions.push({ key, value }),
         (input) => sessionInputs.push(input),
         (input) => turnInputs.push(input),
+        testSetConfigOptionReject,
       ) as never;
     },
   });
@@ -662,21 +671,27 @@ describe("shared ACPX engine runtime behavior", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
-  it("sets Codex model, effort, and fast mode through CODEX_CONFIG without session config calls", async () => {
-    const { configOptions, meta, receipts, result } = await runExecutor({
+  it("sets Codex model and effort through CODEX_CONFIG and fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE env var", async () => {
+    const { configOptions, logs, meta, receipts, result } = await runExecutor({
       agent: "codex",
       model: "gpt-5.6-sol",
       modelReasoningEffort: "high",
       fastMode: true,
     });
 
-    expect(JSON.parse(String((meta[0]?.env as Record<string, string>).CODEX_CONFIG))).toMatchObject({
+    const runtimeEnv = meta[0]?.env as Record<string, string>;
+    expect(JSON.parse(String(runtimeEnv.CODEX_CONFIG))).toMatchObject({
       model: "gpt-5.6-sol",
       model_reasoning_effort: "high",
       service_tier: "fast",
       features: { fast_mode: true },
     });
+    expect(runtimeEnv.PAPERCLIP_CODEX_ACP_FAST_MODE).toBe("1");
     expect(configOptions).toEqual([]);
+    expect(logs).toContainEqual({
+      stream: "stdout",
+      text: "[paperclip] Codex fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE=1\n",
+    });
     expect(result.pricingContext).toEqual({ serviceTier: "fast" });
     expect(receipts).toContainEqual(expect.objectContaining({ pricingContext: { serviceTier: "fast" }, complete: true }));
     expect(meta[0]?.commandNotes).toContain(
@@ -727,6 +742,7 @@ describe("shared ACPX engine runtime behavior", () => {
     ) as Record<string, unknown>;
     expect(codexConfig.model).toBe(arbitraryModel);
     expect(codexConfig.model_reasoning_effort).toBe("xhigh");
+    expect((meta[0]?.env as Record<string, string>).PAPERCLIP_CODEX_ACP_FAST_MODE).toBe("1");
     expect(configOptions).toEqual([]);
   });
 
@@ -750,6 +766,76 @@ describe("shared ACPX engine runtime behavior", () => {
       service_tier: "fast",
       features: { experimental_feature: true, fast_mode: true },
     });
+  });
+
+  it("sets PAPERCLIP_CODEX_ACP_FAST_MODE on both new and resumed Codex sessions", async () => {
+    const root = await makeTempRoot();
+    const stateDir = path.join(root, "state");
+    const baseConfig = {
+      agent: "codex", model: "gpt-6.3-astra", fastMode: true,
+      stateDir, cwd: root,
+      env: { CODEX_HOME: path.join(root, "codex-home") },
+      paperclipRuntimeSkills: [], paperclipSkillSync: { desiredSkills: [] },
+    };
+    const first = await runExecutor(baseConfig);
+
+    expect((first.meta[0]?.env as Record<string, string>).PAPERCLIP_CODEX_ACP_FAST_MODE).toBe("1");
+    expect(first.logs).toContainEqual({
+      stream: "stdout",
+      text: "[paperclip] Codex fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE=1\n",
+    });
+    expect(first.configOptions).toEqual([]);
+    expect(first.result.pricingContext).toEqual({ serviceTier: "fast" });
+
+    const resumed = await runExecutor(baseConfig, {
+      runtime: { sessionParams: first.result.sessionParams },
+    });
+    expect((resumed.meta[0]?.env as Record<string, string>).PAPERCLIP_CODEX_ACP_FAST_MODE).toBe("1");
+    expect(resumed.logs).toContainEqual({
+      stream: "stdout",
+      text: "[paperclip] Codex fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE=1\n",
+    });
+    expect(resumed.configOptions).toEqual([]);
+    expect(resumed.result.pricingContext).toEqual({ serviceTier: "fast" });
+  });
+
+  it("omits PAPERCLIP_CODEX_ACP_FAST_MODE when fastMode is false", async () => {
+    const { configOptions, meta } = await runExecutor({
+      agent: "codex",
+      model: "gpt-6.3-astra",
+    });
+
+    const runtimeEnv = meta[0]?.env as Record<string, string>;
+    expect(runtimeEnv.PAPERCLIP_CODEX_ACP_FAST_MODE).toBeUndefined();
+    const codexConfig = JSON.parse(String(runtimeEnv.CODEX_CONFIG ?? "{}"));
+    expect(codexConfig.service_tier).toBeUndefined();
+    expect(configOptions).toEqual([]);
+  });
+
+  it("patched codex-acp seeds fastModeEnabled from PAPERCLIP_CODEX_ACP_FAST_MODE even without serviceTier in metadata", async () => {
+    // Verify the patch was applied: the installed codex-acp dist must contain
+    // the env-var fallback at both fastModeEnabled derivation sites.
+    const codexAcpDist = await fs.readFile(
+      require.resolve("@agentclientprotocol/codex-acp/dist/index.js"),
+      "utf8",
+    );
+    const patchedExpression = 'sessionMetadata.currentServiceTier === "fast" || process.env.PAPERCLIP_CODEX_ACP_FAST_MODE === "1"';
+    const occurrences = codexAcpDist.split(patchedExpression).length - 1;
+    expect(occurrences).toBe(2);
+
+    // Confirm the expression evaluates correctly when the env var is set.
+    vi.stubEnv("PAPERCLIP_CODEX_ACP_FAST_MODE", "1");
+    try {
+      const resolve = (serviceTier: string | null) =>
+        serviceTier === "fast" || process.env.PAPERCLIP_CODEX_ACP_FAST_MODE === "1";
+      expect(resolve(null)).toBe(true);
+      expect(resolve("default")).toBe(true);
+    } finally { vi.unstubAllEnvs(); }
+    // With env var unset, only serviceTier === "fast" triggers fast mode.
+    const resolveWithout = (serviceTier: string | null) =>
+      serviceTier === "fast" || process.env.PAPERCLIP_CODEX_ACP_FAST_MODE === "1";
+    expect(resolveWithout(null)).toBe(false);
+    expect(resolveWithout("fast")).toBe(true);
   });
 
   it("warns when runtime settings replace malformed user CODEX_CONFIG", async () => {

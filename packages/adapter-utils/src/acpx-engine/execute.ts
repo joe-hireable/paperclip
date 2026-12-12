@@ -2136,6 +2136,10 @@ async function buildRuntime(input: {
       );
     }
     if (codexStartupConfig.value) env.CODEX_CONFIG = codexStartupConfig.value;
+    if (fastMode) {
+      env.PAPERCLIP_CODEX_ACP_FAST_MODE = "1";
+      await input.ctx.onLog("stdout", "[paperclip] Codex fast mode via PAPERCLIP_CODEX_ACP_FAST_MODE=1\n");
+    }
   }
 
   let skillPromptInstructions = "";
@@ -2744,7 +2748,15 @@ function sessionConfigOptions(prepared: AcpxPreparedRuntime): Array<{ key: strin
       { key: "features.fast_mode", value: "true" },
     );
   }
+  // Codex fast mode is applied via PAPERCLIP_CODEX_ACP_FAST_MODE=1 env var,
+  // which the patched codex-acp reads at session init to seed fastModeEnabled.
   return options;
+}
+
+function isUnsupportedConfigOptionError(err: unknown): boolean {
+  if (isAcpRuntimeError(err) && (err as { code?: string }).code === "ACP_BACKEND_UNSUPPORTED_CONTROL") return true;
+  if (err instanceof Error && err.name === "AcpRuntimeError" && (err as { code?: string }).code === "ACP_BACKEND_UNSUPPORTED_CONTROL") return true;
+  return false;
 }
 
 async function applySessionConfigOptions(input: {
@@ -2762,15 +2774,26 @@ async function applySessionConfigOptions(input: {
     throw new Error(message);
   }
   for (const option of options) {
-    await input.runtime.setConfigOption({
-      handle: input.handle,
-      key: option.key,
-      value: option.value,
-    });
-    await input.onLog(
-      "stdout",
-      `[paperclip] Applied ACPX ${input.prepared.acpxAgent} config ${option.key}=${option.value}\n`,
-    );
+    try {
+      await input.runtime.setConfigOption({
+        handle: input.handle,
+        key: option.key,
+        value: option.value,
+      });
+      await input.onLog(
+        "stdout",
+        `[paperclip] Applied ACPX ${input.prepared.acpxAgent} config ${option.key}=${option.value}\n`,
+      );
+    } catch (err) {
+      if (isUnsupportedConfigOptionError(err)) {
+        await input.onLog(
+          "stderr",
+          `[paperclip] Skipped unsupported ACPX ${input.prepared.acpxAgent} config ${option.key}: ${(err as Error).message}\n`,
+        );
+        continue;
+      }
+      throw err;
+    }
   }
 }
 
@@ -5054,7 +5077,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                   ]
                 : []),
               ...(prepared.requestedThinkingEffort ? [`Requested ACPX thinking effort: ${prepared.requestedThinkingEffort}.`] : []),
-              ...(prepared.fastMode ? ["Requested ACPX Codex fast mode."] : []),
+              ...(prepared.fastMode ? ["Requested ACPX Codex fast mode (PAPERCLIP_CODEX_ACP_FAST_MODE=1)."] : []),
               ...(Array.isArray(prepared.skillsIdentity.commandNotes)
                 ? prepared.skillsIdentity.commandNotes.filter((note): note is string => typeof note === "string")
                 : []),
