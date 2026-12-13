@@ -152,6 +152,100 @@ describe("agent lifecycle commands", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("auto-fetches the current revision id when --base-revision-id is omitted", async () => {
+    const CURRENT_REVISION = "44444444-4444-4444-8444-444444444444";
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: { method?: string }) => {
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.includes("instructions-bundle/file")) {
+        return Promise.resolve(jsonResponse({ revision: { id: CURRENT_REVISION }, content: "old" }));
+      }
+      return Promise.resolve(jsonResponse());
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await run(["agent", "instructions-file:put", AGENT_ID, "--path", "AGENTS.md", "--content", "hello"]);
+
+    const calls = fetchMock.mock.calls.map((call) => [call[1]?.method ?? "GET", call[0]]);
+    expect(calls).toEqual([
+      ["GET", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle/file?path=AGENTS.md`],
+      ["PUT", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle/file`],
+    ]);
+    const putBody = JSON.parse(fetchMock.mock.calls[1]![1].body);
+    expect(putBody.baseRevisionId).toBe(CURRENT_REVISION);
+  });
+
+  it("sends null baseRevisionId when the file does not exist yet (404)", async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: { method?: string }) => {
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.includes("instructions-bundle/file")) {
+        return Promise.resolve(jsonResponse({ error: "Not found" }, { status: 404 }));
+      }
+      return Promise.resolve(jsonResponse());
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await run(["agent", "instructions-file:put", AGENT_ID, "--path", "AGENTS.md", "--content", "hello"]);
+
+    const putBody = JSON.parse(fetchMock.mock.calls[1]![1].body);
+    expect(putBody.baseRevisionId).toBeNull();
+  });
+
+  it("respects an explicit --base-revision-id override without auto-fetching", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse()));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await run(["agent", "instructions-file:put", AGENT_ID, "--path", "AGENTS.md", "--content", "hi", "--base-revision-id", REVISION_ID]);
+
+    const calls = fetchMock.mock.calls.map((call) => [call[1]?.method ?? "GET", call[0]]);
+    expect(calls).toEqual([
+      ["PUT", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle/file`],
+    ]);
+    const putBody = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(putBody.baseRevisionId).toBe(REVISION_ID);
+  });
+
+  it("exits with a clear message on a 409 revision conflict", async () => {
+    const CURRENT_REVISION = "44444444-4444-4444-8444-444444444444";
+    const CONFLICT_REVISION = "55555555-5555-4555-8555-555555555555";
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: { method?: string }) => {
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.includes("instructions-bundle/file")) {
+        return Promise.resolve(jsonResponse({ revision: { id: CURRENT_REVISION }, content: "old" }));
+      }
+      if (method === "PUT") {
+        return Promise.resolve(jsonResponse({
+          error: "Instructions changed since the base revision.",
+          details: { code: "INSTRUCTION_REVISION_CONFLICT", currentRevisionId: CONFLICT_REVISION },
+        }, { status: 409 }));
+      }
+      return Promise.resolve(jsonResponse());
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
+      throw new Error(`exit:${code ?? 0}`);
+    }) as typeof process.exit);
+
+    await expect(run(["agent", "instructions-file:put", AGENT_ID, "--path", "AGENTS.md", "--content", "hello"])).rejects.toThrow("exit:1");
+
+    expect(errorSpy.mock.calls.some((args) => String(args[0]).includes("Conflict"))).toBe(true);
+  });
+
+  it("skips auto-fetch when --base-hash is provided", async () => {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse()));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await run(["agent", "instructions-file:put", AGENT_ID, "--path", "notes.md", "--content", "hi", "--base-hash", "null"]);
+
+    const calls = fetchMock.mock.calls.map((call) => [call[1]?.method ?? "GET", call[0]]);
+    expect(calls).toEqual([
+      ["PUT", `http://localhost:3100/api/agents/${AGENT_ID}/instructions-bundle/file`],
+    ]);
+    const putBody = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(putBody.baseHash).toBeNull();
+    expect(putBody.baseRevisionId).toBeUndefined();
+  });
 });
 
 function jsonResponse(body: unknown = { ok: true }, init: ResponseInit = { status: 200 }): Response {

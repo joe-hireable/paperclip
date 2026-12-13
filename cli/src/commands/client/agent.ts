@@ -21,6 +21,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import pc from "picocolors";
+import { ApiRequestError, type PaperclipApiClient } from "../../client/http.js";
 import {
   addCommonClientOptions,
   apiPath,
@@ -699,22 +701,41 @@ export function registerAgentCommands(program: Command): void {
       .requiredOption("--path <path>", "Bundle-relative file path")
       .option("--content <text>", "File content")
       .option("--content-file <path>", "Read file content from disk")
-      .option("--base-revision-id <id>", "Required when writing the entry file. Use revision.id from the instructions-file:get response you based the edit on, or null if the entry file is absent")
+      .option("--base-revision-id <id>", "Base revision id for entry-file writes. Fetched automatically when omitted; pass \"null\" for the first write to a file that does not exist yet")
       .addOption(new Option("--base-hash <hash>", "Required when writing another file in a managed bundle. Use contentHash from the instructions-file:get response, or null for a new file").conflicts("baseRevisionId"))
       .option("--clear-legacy-prompt-template", "Clear legacy prompt template")
       .action(async (agentId: string, opts: AgentInstructionsFilePutOptions) => {
         try {
           const ctx = resolveCommandContext(opts);
           const content = opts.contentFile ? await fs.readFile(opts.contentFile, "utf8") : opts.content;
+
+          let resolvedBaseRevisionId: string | null | undefined = opts.baseRevisionId === "null" ? null : opts.baseRevisionId;
+          if (resolvedBaseRevisionId === undefined && opts.baseHash === undefined) {
+            resolvedBaseRevisionId = await fetchCurrentRevisionId(ctx.api, agentId, opts.path);
+          }
+
           const payload = upsertAgentInstructionsFileSchema.parse({
             path: opts.path,
             content,
-            baseRevisionId: opts.baseRevisionId === "null" ? null : opts.baseRevisionId,
+            baseRevisionId: resolvedBaseRevisionId,
             baseHash: opts.baseHash === "null" ? null : opts.baseHash,
             clearLegacyPromptTemplate: Boolean(opts.clearLegacyPromptTemplate),
           });
-          const result = await ctx.api.put(apiPath`/api/agents/${agentId}/instructions-bundle/file`, payload);
-          printOutput(result, { json: ctx.json });
+          try {
+            const result = await ctx.api.put(apiPath`/api/agents/${agentId}/instructions-bundle/file`, payload);
+            printOutput(result, { json: ctx.json });
+          } catch (err) {
+            if (err instanceof ApiRequestError && err.status === 409) {
+              const details = err.details as Record<string, unknown> | undefined;
+              const code = details?.code;
+              if (code === "INSTRUCTION_REVISION_CONFLICT") {
+                const currentId = details?.currentRevisionId ?? "(unknown)";
+                console.error(pc.red(`Conflict: the instructions file was modified since the base revision (current revision: ${currentId}). Re-read the file and retry.`));
+                process.exit(1);
+              }
+            }
+            throw err;
+          }
         } catch (err) {
           handleCommandError(err);
         }
@@ -894,4 +915,21 @@ function parseJson(value: string): unknown {
 function parseCsv(value: string | undefined): string[] {
   if (!value) return [];
   return value.split(",").map((part) => part.trim()).filter(Boolean);
+}
+
+interface InstructionsFileGetResponse {
+  revision?: { id: string };
+}
+
+async function fetchCurrentRevisionId(api: PaperclipApiClient, agentId: string, filePath: string): Promise<string | null> {
+  const query = new URLSearchParams({ path: filePath });
+  try {
+    const response = await api.get<InstructionsFileGetResponse>(`${apiPath`/api/agents/${agentId}/instructions-bundle/file`}?${query.toString()}`);
+    return response?.revision?.id ?? null;
+  } catch (err) {
+    if (err instanceof ApiRequestError && err.status === 404) {
+      return null;
+    }
+    throw err;
+  }
 }
