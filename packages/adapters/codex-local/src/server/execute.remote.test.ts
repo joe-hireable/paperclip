@@ -11,6 +11,7 @@ const {
   restoreWorkspaceFromSshExecution,
   runSshCommand,
   syncDirectoryToSsh,
+  validateExistingRemoteWorkspace,
   startAdapterExecutionTargetPaperclipBridge,
 } = vi.hoisted(() => ({
   runChildProcess: vi.fn(async () => ({
@@ -26,8 +27,9 @@ const {
   resolveCommandForLogs: vi.fn(async () => "/usr/bin/codex"),
   prepareWorkspaceForSshExecution: vi.fn(async () => ({ gitBacked: false })),
   restoreWorkspaceFromSshExecution: vi.fn(async () => undefined),
-  runSshCommand: vi.fn(async () => ({ stdout: Buffer.from("{}").toString("base64"), stderr: "" })),
+  runSshCommand: vi.fn(async (_spec: unknown, _command: string) => ({ stdout: Buffer.from("{}").toString("base64"), stderr: "" })),
   syncDirectoryToSsh: vi.fn(async () => undefined),
+  validateExistingRemoteWorkspace: vi.fn(async (input: { remoteCwd: string }) => input.remoteCwd),
   startAdapterExecutionTargetPaperclipBridge: vi.fn(async () => ({
     env: {
       PAPERCLIP_API_URL: "http://127.0.0.1:4310",
@@ -60,6 +62,7 @@ vi.mock("@paperclipai/adapter-utils/ssh", async () => {
     restoreWorkspaceFromSshExecution,
     runSshCommand,
     syncDirectoryToSsh,
+    validateExistingRemoteWorkspace,
   };
 });
 
@@ -73,6 +76,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   };
 });
 
+import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
 import { execute } from "./execute.js";
 
 describe("codex remote execution", () => {
@@ -116,6 +120,7 @@ describe("codex remote execution", () => {
         taskKey: null,
       },
       config: {
+        engine: "cli",
         command: "codex",
         env: {
           CODEX_HOME: codexHomeDir,
@@ -279,6 +284,7 @@ describe("codex remote execution", () => {
         taskKey: null,
       },
       config: {
+        engine: "cli",
         command: "codex",
         env: {
           CODEX_HOME: codexHomeDir,
@@ -360,6 +366,7 @@ describe("codex remote execution", () => {
         taskKey: null,
       },
       config: {
+        engine: "cli",
         command: "codex",
         env: {
           CODEX_HOME: codexHomeDir,
@@ -388,9 +395,10 @@ describe("codex remote execution", () => {
 
     expect(runChildProcess).toHaveBeenCalledTimes(1);
     const call = runChildProcess.mock.calls[0] as unknown as [string, string, string[]] | undefined;
-    expect(call?.[2]).toEqual([
+    expect(call?.[2].slice(call[2].indexOf("exec"))).toEqual([
       "exec",
       "--json",
+      "--dangerously-bypass-approvals-and-sandbox",
       "-",
     ]);
   });
@@ -431,6 +439,7 @@ describe("codex remote execution", () => {
         taskKey: null,
       },
       config: {
+        engine: "cli",
         command: "codex",
         env: {
           CODEX_HOME: codexHomeDir,
@@ -459,9 +468,10 @@ describe("codex remote execution", () => {
 
     expect(runChildProcess).toHaveBeenCalledTimes(1);
     const call = runChildProcess.mock.calls[0] as unknown as [string, string, string[]] | undefined;
-    expect(call?.[2]).toEqual([
+    expect(call?.[2].slice(call[2].indexOf("exec"))).toEqual([
       "exec",
       "--json",
+      "--dangerously-bypass-approvals-and-sandbox",
       "resume",
       "session-123",
       "-",
@@ -504,6 +514,7 @@ describe("codex remote execution", () => {
         taskKey: null,
       },
       config: {
+        engine: "cli",
         command: "codex",
         env: {
           CODEX_HOME: codexHomeDir,
@@ -538,9 +549,10 @@ describe("codex remote execution", () => {
     const call = runChildProcess.mock.calls[0] as unknown as
       | [string, string, string[], { env: Record<string, string>; remoteExecution?: { remoteCwd: string } | null }]
       | undefined;
-    expect(call?.[2]).toEqual([
+    expect(call?.[2].slice(call[2].indexOf("exec"))).toEqual([
       "exec",
       "--json",
+      "--dangerously-bypass-approvals-and-sandbox",
       "resume",
       "session-123",
       "-",
@@ -568,7 +580,7 @@ describe("codex remote execution", () => {
         adapterConfig: {},
       },
       runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
-      config: { command: "codex", env: { CODEX_HOME: codexHomeDir } },
+      config: { engine: "cli", command: "codex", env: { CODEX_HOME: codexHomeDir } },
       context: {
         paperclipWorkspace: {
           cwd: workspaceDir,
@@ -617,4 +629,324 @@ describe("codex remote execution", () => {
     expect(call?.[3].env.CODEX_HOME).toBe("/app/.paperclip-runtime/codex/home");
     expect(call?.[3].remoteExecution?.remoteCwd).toBe("/app");
   });
+
+  it("attaches an explicit shared remote cwd without uploading controller source", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-attach-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const codexHomeDir = path.join(rootDir, "codex-home");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(codexHomeDir, { recursive: true });
+    await writeFile(path.join(workspaceDir, "SHOULD_NOT_UPLOAD.txt"), "local only\n", "utf8");
+    await writeFile(path.join(codexHomeDir, "auth.json"), "{}", "utf8");
+    const remoteCwd = "/srv/existing-worktree";
+
+    await execute({
+      runId: "run-attach",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "CodexCoder",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        engine: "cli",
+        command: "codex",
+        cwd: remoteCwd,
+        env: { CODEX_HOME: codexHomeDir },
+      },
+      context: {
+        paperclipWorkspace: {
+          cwd: workspaceDir,
+          source: "project_primary",
+          mode: "shared_workspace",
+          strategy: "project_primary",
+        },
+      },
+      executionTarget: {
+        kind: "remote",
+        transport: "ssh",
+        remoteCwd: "/srv",
+        spec: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/srv",
+          remoteCwd: "/srv",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(validateExistingRemoteWorkspace).toHaveBeenCalledTimes(1);
+    expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
+    expect(syncDirectoryToSsh).toHaveBeenCalledTimes(1);
+    const homeSyncArgs = (syncDirectoryToSsh.mock.calls[0] as unknown[])?.[0] as { localDir: string; remoteDir: string };
+    expect(homeSyncArgs.localDir).not.toBe(workspaceDir);
+    expect(homeSyncArgs.remoteDir.startsWith(`${remoteCwd}/.paperclip-runtime/`)).toBe(true);
+    const call = runChildProcess.mock.calls[0] as unknown as
+      | [string, string, string[], { env: Record<string, string>; remoteExecution?: { remoteCwd: string } | null }]
+      | undefined;
+    expect(call?.[3].env.PAPERCLIP_WORKSPACE_REALIZATION_MODE).toBe("in_place");
+    expect(call?.[3].env.PAPERCLIP_WORKSPACE_AUTHORITATIVE_ROOT).toBe(remoteCwd);
+    expect(call?.[3].remoteExecution?.remoteCwd).toBe(remoteCwd);
+  });
+
+  it("fails before any upload when the explicit remote cwd cannot be attached", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-attach-missing-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const codexHomeDir = path.join(rootDir, "codex-home");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(codexHomeDir, { recursive: true });
+    await writeFile(path.join(codexHomeDir, "auth.json"), "{}", "utf8");
+    validateExistingRemoteWorkspace.mockRejectedValueOnce(Object.assign(
+      new Error("Remote workspace is not an existing directory inside the environment root."),
+      { code: "REMOTE_WORKSPACE_UNAVAILABLE" },
+    ));
+
+    await expect(execute({
+      runId: "run-attach-missing",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "CodexCoder",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        engine: "cli",
+        command: "codex",
+        cwd: "/srv/missing-worktree",
+        env: { CODEX_HOME: codexHomeDir },
+      },
+      context: {
+        paperclipWorkspace: {
+          cwd: workspaceDir,
+          source: "project_primary",
+          executionWorkspacePreference: "reuse_existing",
+        },
+      },
+      executionTarget: {
+        kind: "remote",
+        transport: "ssh",
+        remoteCwd: "/srv",
+        spec: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/srv",
+          remoteCwd: "/srv",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    })).rejects.toMatchObject({ code: "REMOTE_WORKSPACE_UNAVAILABLE" });
+
+    expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
+    expect(syncDirectoryToSsh).not.toHaveBeenCalled();
+    expect(runChildProcess).not.toHaveBeenCalled();
+  });
+
+  it("reselects the full assignment and bootstrap guidance after a failed resume", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-cli-fallback-context-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+
+    runChildProcess
+      .mockResolvedValueOnce({
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: "",
+        stderr: "unknown thread id session-old",
+        pid: 123,
+        startedAt: new Date().toISOString(),
+      })
+      .mockResolvedValueOnce({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "thread.started", thread_id: "session-fresh" }),
+          JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }),
+        ].join("\\n"),
+        stderr: "",
+        pid: 124,
+        startedAt: new Date().toISOString(),
+      });
+
+    await execute({
+      runId: "run-codex-cli-fallback-context",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Codex Coder",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      },
+      runtime: {
+        sessionId: "session-old",
+        sessionParams: { sessionId: "session-old", cwd: workspaceDir },
+        sessionDisplayId: "session-old",
+        taskKey: null,
+      },
+      config: {
+        engine: "cli",
+        command: "codex",
+        env: { OPENAI_API_KEY: "fixture-openai-key" },
+      },
+      context: {
+        ...createPromptContextFixture(),
+        paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" },
+      },
+      onLog: async () => {},
+    });
+
+    expect(runChildProcess).toHaveBeenCalledTimes(2);
+    const first = (runChildProcess.mock.calls[0] as unknown as [string, string, string[], { stdin?: string }])[3]?.stdin ?? "";
+    const retry = (runChildProcess.mock.calls[1] as unknown as [string, string, string[], { stdin?: string }])[3]?.stdin ?? "";
+    expect(first).toContain("## Compact assignment");
+    expect(first).not.toContain("Explain the next step before starting work.");
+    expect(retry).toContain("## Owned assignment");
+    expect(retry).toContain("Explain the next step before starting work.");
+    expect(retry).not.toContain("## Compact assignment");
+    expect(retry.indexOf("comment-first")).toBeLessThan(retry.indexOf("comment-second"));
+    expect(retry.split("Append the same ledger entry.")).toHaveLength(3);
+  });
+
+  function sshTarget() {
+    return {
+      kind: "remote" as const,
+      transport: "ssh" as const,
+      remoteCwd: "/remote/workspace",
+      spec: {
+        host: "127.0.0.1",
+        port: 2222,
+        username: "fixture",
+        remoteWorkspacePath: "/remote/workspace",
+        remoteCwd: "/remote/workspace",
+        privateKey: "PRIVATE KEY",
+        knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+        strictHostKeyChecking: true,
+      },
+    };
+  }
+
+  async function runRemote(config: Record<string, unknown>, workspaceDir: string) {
+    return execute({
+      runId: "run-native",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "CodexCoder",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "codex", ...config },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      executionTarget: sshTarget(),
+      onLog: async () => {},
+    });
+  }
+
+  function spawnedEnv(): Record<string, string> {
+    const call = runChildProcess.mock.calls.at(-1) as unknown as
+      | [string, string, string[], { env: Record<string, string> }]
+      | undefined;
+    return call?.[3].env ?? {};
+  }
+
+  it("keeps managed SSH staging when remoteCredentials is unset or managed", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-managed-explicit-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const codexHomeDir = path.join(rootDir, "codex-home");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(codexHomeDir, { recursive: true });
+    await writeFile(path.join(codexHomeDir, "auth.json"), "{}", "utf8");
+
+    await runRemote({ remoteCredentials: "managed", env: { CODEX_HOME: codexHomeDir } }, workspaceDir);
+
+    expect(syncDirectoryToSsh).toHaveBeenCalledTimes(1);
+    expect(spawnedEnv().CODEX_HOME).toBe(
+      "/remote/workspace/.paperclip-runtime/runs/run-native/workspace/.paperclip-runtime/codex/home",
+    );
+  });
+
+  it("stages no auth and copies nothing back in native SSH mode", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-native-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const remoteHome = path.join(rootDir, "should-not-exist", "codex");
+    await mkdir(workspaceDir, { recursive: true });
+    const previousHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = path.join(rootDir, "controller-home");
+    try {
+      await runRemote({ remoteCredentials: "native" }, workspaceDir);
+      expect(syncDirectoryToSsh).not.toHaveBeenCalled();
+      expect(spawnedEnv().CODEX_HOME).toBeUndefined();
+      expect(runSshCommand).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining("auth.json"),
+        expect.anything(),
+      );
+
+      vi.clearAllMocks();
+      await runRemote({ remoteCredentials: "native", env: { CODEX_HOME: remoteHome } }, workspaceDir);
+      expect(syncDirectoryToSsh).not.toHaveBeenCalled();
+      expect(spawnedEnv().CODEX_HOME).toBe(remoteHome);
+      await expect(readdir(path.dirname(remoteHome))).rejects.toThrow();
+    } finally {
+      if (previousHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previousHome;
+    }
+  });
+
+  it("does not fail a successful SSH run when remote cleanup fails", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-codex-cleanup-fail-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    const codexHomeDir = path.join(rootDir, "codex-home");
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(codexHomeDir, { recursive: true });
+    await writeFile(path.join(codexHomeDir, "auth.json"), "{}", "utf8");
+    runChildProcess.mockResolvedValue({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout: [
+        JSON.stringify({ type: "thread.started", thread_id: "session-fresh" }),
+        JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }),
+      ].join("\n"),
+      stderr: "",
+      pid: 123,
+      startedAt: new Date().toISOString(),
+    });
+    runSshCommand.mockImplementation(async (_spec: unknown, command: string) => {
+      if (String(command).startsWith("rm ")) throw new Error("cleanup failed");
+      const missing = new Error("missing auth.json") as NodeJS.ErrnoException;
+      missing.code = "ENOENT";
+      throw missing;
+    });
+
+    await expect(runRemote({ env: { CODEX_HOME: codexHomeDir } }, workspaceDir)).resolves.toMatchObject({
+      exitCode: 0,
+    });
+    expect(runSshCommand).toHaveBeenCalledWith(
+      expect.anything(),
+      "rm -rf -- '/remote/workspace/.paperclip-runtime/runs/run-native'",
+    );
+  });
+
 });

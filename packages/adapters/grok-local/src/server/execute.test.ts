@@ -1,8 +1,10 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
+import { createPromptContextFixture } from "@paperclipai/adapter-utils/test-fixtures/prompt-context";
 
 // Bundles the remote-lane mock state and every mocked execution-target
 // function behind one hoisted object, so the `vi.mock` factory below (which
@@ -61,8 +63,8 @@ vi.mock("@paperclipai/adapter-utils/execution-target", () => ({
     (mocks.ensureRuntimeInstalledMock as (...args: unknown[]) => unknown)(...args),
   prepareAdapterExecutionTargetRuntime: (...args: unknown[]) =>
     (mocks.prepareRuntimeMock as (...args: unknown[]) => unknown)(...args),
-  readAdapterExecutionTarget: () =>
-    mocks.state.isRemote ? { kind: "remote", transport: "ssh" } : { kind: "local" },
+  readAdapterExecutionTarget: (input: { executionTarget?: unknown }) => input.executionTarget ??
+    (mocks.state.isRemote ? { kind: "remote", transport: "ssh" } : { kind: "local" }),
   resolveAdapterExecutionTargetCommandForLogs: (...args: unknown[]) =>
     (mocks.resolveCommandForLogsMock as (...args: unknown[]) => unknown)(...args),
   resolveAdapterExecutionTargetTimeoutSec: (_target: unknown, timeoutSec: number) => timeoutSec,
@@ -127,6 +129,8 @@ function makeRestoreWorkspace(
 
 function makeSuccessfulRunResult(overrides: Partial<{ sessionId: string }> = {}) {
   return {
+    pid: null,
+    startedAt: new Date().toISOString(),
     exitCode: 0,
     signal: null,
     timedOut: false,
@@ -159,6 +163,61 @@ async function makeCtx(runId: string, cwd: string): Promise<AdapterExecutionCont
 }
 
 describe("grok_local execute", () => {
+  it.each([false, true])("resumes a managed connection only when its isolated history exists (%s)", async present => {
+    const root = await makeTempRoot();
+    const ctx = await makeCtx("managed-resume", root);
+    ctx.config.managedAiConnection = true;
+    ctx.config.env = { GROK_HOME: path.join(root, "home"), XAI_API_KEY: "fixture-key" };
+    ctx.runtime.sessionParams = { sessionId: "fixture-session", cwd: root };
+    if (present) await fs.mkdir(path.join(root, "home", "sessions", "encoded-cwd", "fixture-session"), { recursive: true });
+    runProcessMock.mockResolvedValue(makeSuccessfulRunResult({ sessionId: "next-session" }));
+    const result = await execute(ctx);
+    expect((runProcessMock.mock.calls[0][3] as string[]).includes("--resume")).toBe(present);
+    expect(result.sessionParams?.sessionId).toBe("next-session");
+  });
+  it("resumes the conversation while rotating runtime tool access", async () => {
+    const root = await makeTempRoot();
+    runProcessMock.mockResolvedValue(makeSuccessfulRunResult({ sessionId: "existing-session" }));
+    const first = await execute(await makeCtx("before-tools", root));
+    const second = await makeCtx("after-tools", root);
+    second.runtime.sessionParams = first.sessionParams ?? null;
+    second.context.refreshTools = true;
+    second.runtimeTools = { version: 1, guidance: "GitHub is now connected", mcpEndpoint: "https://example.test/current-tools/mcp",
+      rest: { connectionsSearch: "https://example.test/search", connectionRequest: "https://example.test/request" },
+      bearerToken: "current-tool-token", expiresAt: "2027-01-01T00:00:00Z", tools: ["connections_search", "connection_request"] };
+    const result = await execute(second);
+    const args = runProcessMock.mock.calls[1][3] as string[];
+    expect(args[args.indexOf("--resume") + 1]).toBe("existing-session");
+    expect(runProcessMock.mock.calls[1][4].env.PAPERCLIP_RUNTIME_TOOLS_MCP_URL).toBe("https://example.test/current-tools/mcp");
+    expect(result.sessionParams?.sessionId).toBe("existing-session");
+  });
+
+  it("clears an unavailable managed session when the fresh turn provides no replacement ID", async () => {
+    const root = await makeTempRoot();
+    const ctx = await makeCtx("missing-history", root);
+    ctx.config.managedAiConnection = true;
+    ctx.config.env = { GROK_HOME: path.join(root, "home"), XAI_API_KEY: "fixture-key" };
+    ctx.runtime.sessionParams = { sessionId: "discarded-session", cwd: root };
+    runProcessMock.mockResolvedValue({ ...makeSuccessfulRunResult(), stdout: JSON.stringify({ type: "end", stopReason: "EndTurn" }) });
+    const result = await execute(ctx);
+    expect((runProcessMock.mock.calls[0][3] as string[]).includes("--resume")).toBe(false);
+    expect(result.sessionParams).toBeNull();
+    expect(result.clearSession).toBe(true);
+  });
+
+  it.each(["grok-4.7", "grok-4.6"])("forwards the explicit %s model and xhigh effort", async (model) => {
+    const root = await makeTempRoot();
+    const ctx = await makeCtx("model-selection", root);
+    ctx.config = { cwd: root, model, reasoningEffort: "xhigh" };
+    runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+
+    await execute(ctx);
+
+    const args = runProcessMock.mock.calls[0][3] as string[];
+    expect(args[args.indexOf("--model") + 1]).toBe(model);
+    expect(args[args.indexOf("--reasoning-effort") + 1]).toBe("xhigh");
+  });
+
   beforeEach(() => {
     mocks.state.isRemote = false;
     mocks.state.prepareRuntimeResult = null;
@@ -173,7 +232,235 @@ describe("grok_local execute", () => {
     await Promise.all(tempRoots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
   });
 
-  it("stages Grok-native instructions and skills into the workspace for the run and cleans them up afterward", async () => {
+  async function cancellableContext(stop: () => Promise<void>) {
+    const ctx = await makeCtx("remote-cancellation", await makeTempRoot());
+    const controller = new AbortController();
+    const remoteExecute = vi.fn(async () => makeSuccessfulRunResult());
+    ctx.signal = controller.signal;
+    ctx.stopRemoteStartup = vi.fn(stop);
+    ctx.onCancellationReady = vi.fn(async () => {});
+    ctx.executionTarget = { kind: "remote", transport: "sandbox", providerKey: "daytona", remoteCwd: "/remote/workspace",
+      runner: { execute: remoteExecute } };
+    remoteState.isRemote = true;
+    runProcessMock.mockImplementation(async (_runId, target) => {
+      expect(ctx.onCancellationReady).toHaveBeenCalledOnce();
+      return target.runner.execute({ command: "grok" });
+    });
+    return { ctx, controller, remoteExecute };
+  }
+
+  it("settles remote cancellation only after the sandbox stop receipt, even if the command RPC hangs", async () => {
+    let confirmStop!: () => void;
+    const receipt = new Promise<void>(resolve => { confirmStop = resolve; });
+    const f = await cancellableContext(() => receipt);
+    f.remoteExecute.mockImplementation(() => new Promise(() => {}));
+    let settled = false;
+    const execution = execute(f.ctx).finally(() => { settled = true; });
+    await vi.waitFor(() => expect(f.remoteExecute).toHaveBeenCalledOnce());
+    f.controller.abort(new Error("Interrupted to send queued messages"));
+    await vi.waitFor(() => expect(f.ctx.stopRemoteStartup).toHaveBeenCalledOnce());
+    expect(settled).toBe(false);
+    confirmStop();
+    expect(await execution).toMatchObject({ errorCode: "cancelled",
+      resultJson: { executionCancellation: { state: "acknowledged" } } });
+    expect(runProcessMock).toHaveBeenCalledOnce();
+  });
+
+  it("keeps ownership of the command when remote termination cannot be verified", async () => {
+    const f = await cancellableContext(async () => { throw new Error("stop unverified"); });
+    let finishCommand!: (result: ReturnType<typeof makeSuccessfulRunResult>) => void;
+    f.remoteExecute.mockImplementation(() => new Promise(resolve => { finishCommand = resolve; }));
+    let settled = false;
+    const execution = execute(f.ctx).catch(error => error).finally(() => { settled = true; });
+    await vi.waitFor(() => expect(f.remoteExecute).toHaveBeenCalledOnce());
+    f.controller.abort();
+    await vi.waitFor(() => expect(f.ctx.stopRemoteStartup).toHaveBeenCalledOnce());
+    expect(settled).toBe(false);
+    finishCommand(makeSuccessfulRunResult());
+    expect(await execution).toEqual(new Error("stop unverified"));
+    expect(runProcessMock).toHaveBeenCalledOnce();
+  });
+
+  it("does not start Grok when cancellation was requested before registration", async () => {
+    const f = await cancellableContext(async () => {});
+    f.ctx.onCancellationReady = vi.fn(async () => { f.controller.abort(); });
+    expect(await execute(f.ctx)).toMatchObject({ errorCode: "cancelled",
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      resultJson: { executionCancellation: { state: "acknowledged" } } });
+    expect(runProcessMock).not.toHaveBeenCalled();
+    expect(prepareRuntimeMock).not.toHaveBeenCalled();
+    expect(f.ctx.stopRemoteStartup).toHaveBeenCalledOnce();
+  });
+
+  it("does not acknowledge an early cancellation when its acquired sandbox cannot stop", async () => {
+    const f = await cancellableContext(async () => { throw new Error("stop unverified"); });
+    f.ctx.onCancellationReady = vi.fn(async () => { f.controller.abort(); });
+    await expect(execute(f.ctx)).rejects.toThrow("stop unverified");
+    expect(runProcessMock).not.toHaveBeenCalled();
+  });
+
+  it("retains workspace recovery evidence when a confirmed stop prevents copy-back", async () => {
+    const f = await cancellableContext(async () => {});
+    prepareRuntimeMock.mockImplementationOnce(async () => ({ workspaceRemoteDir: "/remote/workspace", assetDirs: {},
+      restoreWorkspace: async () => { throw new Error("sandbox stopped during restore"); },
+    }));
+    f.remoteExecute.mockImplementation(() => new Promise(() => {}));
+    const execution = execute(f.ctx);
+    await vi.waitFor(() => expect(f.remoteExecute).toHaveBeenCalledOnce());
+    f.controller.abort();
+    const result = await execution;
+    expect(result.resultJson?.executionCancellation).toMatchObject({ state: "acknowledged" });
+    expect(result.resultJson?.workspaceRestoreFailure).toBeTruthy();
+  });
+
+  it("does not stop the sandbox after a normal completed turn", async () => {
+    const f = await cancellableContext(async () => {});
+    expect(await execute(f.ctx)).toMatchObject({ exitCode: 0 });
+    f.controller.abort();
+    expect(f.ctx.stopRemoteStartup).not.toHaveBeenCalled();
+  });
+
+  it("dispatches a restricted binding with its selected home and prompt-only controls", async () => {
+    const cwd = await makeTempRoot();
+    const ctx = await makeCtx("restricted-grok", cwd);
+    ctx.config = { cwd, timeoutSec: 10, model: "grok-4.6-build", executionBindingMode: "prompt_only", env: { GROK_HOME: `${cwd}/account` } };
+    runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+    const result = await execute(ctx);
+    const call = runProcessMock.mock.calls[0]!;
+    expect(call[4].env.GROK_HOME).toBe(`${cwd}/account`);
+    expect(call[4].cleanupOwnedProcessGroup).toBe(process.platform === "linux");
+    const args: string[] = call[3];
+    expect(args).toContain("--model");
+    expect(args[args.indexOf("--model") + 1]).toBe("grok-4.6-build");
+    expect(args[args.indexOf("--permission-mode") + 1]).toBe("dontAsk");
+    expect(args).not.toContain("--always-approve");
+    expect(args).toContain("--disable-web-search");
+    expect(args).toContain("--no-subagents");
+    expect(args[args.indexOf("--max-turns") + 1]).toBe("1");
+    expect(args[args.indexOf("--deny") + 1]).toBe("*");
+    expect(args).toContain("--disallowed-tools");
+    expect(result.resultJson).toMatchObject({ requestedModel: "grok-4.6-build", servedModel: null });
+    for (const extra of [{ extraArgs: ["--always-approve"] }, { reasoningEffort: "high" }, { executionBindingMode: "read_only" }, { model: "grok-build" }, { env: {} }, { timeoutSec: 0 }, { maxTurnsPerRun: 0 }, { maxTurnsPerRun: 1.5 }]) {
+      await expect(execute({ ...ctx, config: { ...ctx.config, ...extra } })).rejects.toThrow("restricted");
+    }
+    mocks.state.isRemote = true;
+    await expect(execute(ctx)).rejects.toThrow("restricted");
+  });
+
+  it.each([null, "Project instructions must remain unchanged.\n"])(
+    "keeps concurrent managed instructions separate without changing project Agents.md: %s",
+    async (projectInstructions) => {
+      const cwd = await makeTempRoot();
+      const managed = await makeTempRoot();
+      const projectPath = path.join(cwd, "Agents.md");
+      if (projectInstructions !== null) await fs.writeFile(projectPath, projectInstructions, "utf8");
+      const rules = ["You are Agent Alpha.\nKeep the first task private.\n", "You are Agent Beta.\nKeep the second task private.\n"];
+      const contexts = await Promise.all(rules.map(async (content, index) => {
+        const instructionsFilePath = path.join(managed, `agent-${index}.md`);
+        await fs.writeFile(instructionsFilePath, content, "utf8");
+        const ctx = await makeCtx(`concurrent-${index}`, cwd);
+        ctx.agent.id = `agent-${index}`;
+        ctx.config = { cwd, instructionsFilePath, paperclipRuntimeSkills: [], paperclipSkillSync: { desiredSkills: [] } };
+        ctx.onMeta = vi.fn(async () => {});
+        return ctx;
+      }));
+      let started = 0;
+      let release!: () => void;
+      const bothStarted = new Promise<void>((resolve) => { release = resolve; });
+      const delivered = new Map<string, string>();
+      runProcessMock.mockImplementation(async (runId, _target, _command, args: string[]) => {
+        if (++started === 2) release();
+        await bothStarted;
+        const rulesIndex = args.indexOf("--rules");
+        expect(rulesIndex).toBeGreaterThan(-1);
+        delivered.set(runId, args[rulesIndex + 1]!);
+        if (projectInstructions === null) expect(await pathExists(projectPath)).toBe(false);
+        else expect(await fs.readFile(projectPath, "utf8")).toBe(projectInstructions);
+        return makeSuccessfulRunResult();
+      });
+
+      const results = await Promise.all(contexts.map(execute));
+
+      expect(results.map((result) => result.exitCode)).toEqual([0, 0]);
+      for (const [index, ctx] of contexts.entries()) {
+        expect(delivered.get(ctx.runId)).toBe(rules[index]);
+        const metadata = vi.mocked(ctx.onMeta!).mock.calls[0]![0];
+        expect(metadata.commandArgs).not.toContain(rules[index]);
+      }
+      if (projectInstructions === null) expect(await pathExists(projectPath)).toBe(false);
+      else expect(await fs.readFile(projectPath, "utf8")).toBe(projectInstructions);
+    },
+  );
+
+  it("passes uppercase AGENTS.md through rules without creating a shared alias file", async () => {
+    const cwd = await makeTempRoot();
+    const canonical = path.join(cwd, "AGENTS.md");
+    await fs.writeFile(canonical, "Canonical project instructions.\n", "utf8");
+    runProcessMock.mockImplementation(async (_runId, _target, _command, args: string[]) => {
+      expect(args[args.indexOf("--rules") + 1]).toBe("Canonical project instructions.\n");
+      expect(await pathExists(path.join(cwd, "Agents.md"))).toBe(false);
+      return makeSuccessfulRunResult();
+    });
+
+    await execute(await makeCtx("canonical-instructions", cwd));
+
+    expect(await fs.readFile(canonical, "utf8")).toBe("Canonical project instructions.\n");
+    expect(await pathExists(path.join(cwd, "Agents.md"))).toBe(false);
+  });
+
+  it("rejects unreadable managed instructions even when the project has Agents.md", async () => {
+    const cwd = await makeTempRoot();
+    const projectPath = path.join(cwd, "Agents.md");
+    await fs.writeFile(projectPath, "Existing project policy.\n", "utf8");
+    const ctx = await makeCtx("missing-instructions", cwd);
+    ctx.config.instructionsFilePath = path.join(cwd, "missing.md");
+    runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+
+    await expect(execute(ctx)).rejects.toMatchObject({ code: "ENOENT" });
+
+    expect(runProcessMock).not.toHaveBeenCalled();
+    expect(await fs.readFile(projectPath, "utf8")).toBe("Existing project policy.\n");
+  });
+
+  it.each([0, 1])("bounds inline instructions by UTF-8 bytes at 64 KiB plus %i", async (extraBytes) => {
+    const cwd = await makeTempRoot();
+    const instructionsFilePath = path.join(cwd, "managed-policy.md");
+    const content = "é".repeat(32 * 1024) + "x".repeat(extraBytes);
+    await fs.writeFile(instructionsFilePath, content, "utf8");
+    const ctx = await makeCtx("instruction-byte-limit", cwd);
+    ctx.config.instructionsFilePath = instructionsFilePath;
+    runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+
+    if (extraBytes === 0) {
+      await expect(execute(ctx)).resolves.toMatchObject({ exitCode: 0 });
+      const args = runProcessMock.mock.calls[0]![3] as string[];
+      expect(args[args.indexOf("--rules") + 1]).toBe(content);
+    } else {
+      await expect(execute(ctx)).rejects.toThrow(/64 KiB.*UTF-8.*Reduce/i);
+      expect(runProcessMock).not.toHaveBeenCalled();
+      expect(ensureRuntimeInstalledMock).not.toHaveBeenCalled();
+    }
+  });
+
+  it("delivers managed instruction text to remote runs without a host file reference", async () => {
+    const cwd = await makeTempRoot();
+    const managed = await makeTempRoot();
+    const instructionsFilePath = path.join(managed, "instructions.md");
+    await fs.writeFile(instructionsFilePath, "Remote run policy.\n", "utf8");
+    remoteState.isRemote = true;
+    const ctx = await makeCtx("remote-instructions", cwd);
+    ctx.config = { cwd, instructionsFilePath, env: { XAI_API_KEY: "fixture-api-key" } };
+    runProcessMock.mockImplementation(async (_runId, _target, _command, args: string[]) => {
+      expect(args[args.indexOf("--rules") + 1]).toBe("Remote run policy.\n");
+      expect(args).not.toContain(`@${instructionsFilePath}`);
+      expect(await pathExists(path.join(cwd, "Agents.md"))).toBe(false);
+      return makeSuccessfulRunResult();
+    });
+
+    await execute(ctx);
+  });
+
+  it("passes managed rules directly while staging and cleaning up native skills", async () => {
     const root = await makeTempRoot();
     const instructionsPath = path.join(root, "managed", "AGENTS.md");
     const skillSource = path.join(root, "runtime-skills", "paperclip");
@@ -193,7 +480,8 @@ describe("grok_local execute", () => {
       // Grok >= 1.0 enforces `dontAsk` as deny-by-default over --always-approve,
       // so no permission mode may be passed unless explicitly configured.
       expect(args).not.toContain("--permission-mode");
-      expect(await fs.readFile(path.join(root, "Agents.md"), "utf8")).toContain("You are Grok.");
+      expect(args[args.indexOf("--rules") + 1]).toBe("You are Grok.\n");
+      expect(await pathExists(path.join(root, "Agents.md"))).toBe(false);
       expect(await pathExists(path.join(root, ".claude", "skills", "paperclip", "SKILL.md"))).toBe(true);
       await options.onLog?.("stdout", '{"type":"text","data":"done"}\n');
       return {
@@ -305,29 +593,167 @@ describe("grok_local execute", () => {
     }
   });
 
-  it("sets GROK_HOME to the company home in subscription mode, and leaves it unset when XAI_API_KEY exists", async () => {
-    let seenEnv: Record<string, string> = {};
-    runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
-      seenEnv = options.env;
-      return makeSuccessfulRunResult();
+  describe("local lane GROK_HOME", () => {
+    let previousApiKey: string | undefined;
+    let previousPaperclipHome: string | undefined;
+    let previousGrokHome: string | undefined;
+
+    beforeEach(async () => {
+      previousApiKey = process.env.XAI_API_KEY;
+      previousPaperclipHome = process.env.PAPERCLIP_HOME;
+      previousGrokHome = process.env.GROK_HOME;
+      process.env.PAPERCLIP_HOME = await makeTempRoot();
+      delete process.env.XAI_API_KEY;
+      delete process.env.GROK_HOME;
     });
 
-    const previousApiKey = process.env.XAI_API_KEY;
-    try {
-      delete process.env.XAI_API_KEY;
-      await execute(await makeCtx("run-subscription-home", await makeTempRoot()));
-      expect(seenEnv.GROK_HOME).toBe(resolveManagedGrokHomeDir(process.env, "company-1"));
+    afterEach(() => {
+      if (previousApiKey === undefined) delete process.env.XAI_API_KEY;
+      else process.env.XAI_API_KEY = previousApiKey;
+      if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+      if (previousGrokHome === undefined) delete process.env.GROK_HOME;
+      else process.env.GROK_HOME = previousGrokHome;
+    });
 
-      // The XAI_API_KEY path stays unchanged: no GROK_HOME is set when the key
-      // exists, because the CLI authenticates via the environment variable
-      // directly, not from the company Grok home's auth.json.
+    it("leaves GROK_HOME unset when the company home has no usable auth", async () => {
+      let seenEnv: Record<string, string> = {};
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        seenEnv = options.env;
+        return makeSuccessfulRunResult();
+      });
+
+      await execute(await makeCtx("run-subscription-home-empty", await makeTempRoot()));
+      expect(seenEnv.GROK_HOME).toBeUndefined();
+    });
+
+    it("lets a local child read the host login when the company home is empty", async () => {
+      const hostRoot = await makeTempRoot();
+      const hostHome = path.join(hostRoot, ".grok");
+      await fs.mkdir(hostHome);
+      const auth = grokAuth({ key: "fixture-host-key", expiresAt: NEWER_EXPIRY });
+      await fs.writeFile(path.join(hostHome, "auth.json"), auth);
+      const companyHome = resolveManagedGrokHomeDir(process.env, "company-1");
+      await fs.mkdir(companyHome, { recursive: true });
+      const ctx = await makeCtx("run-host-login-child", await makeTempRoot());
+      ctx.config.env = { HOME: hostRoot };
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        // A real subprocess with Grok's home lookup contract, using only
+        // disposable fixture credentials. No provider request is made.
+        const stdout = execFileSync(process.execPath, ["-e", `
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const home = process.env.GROK_HOME || path.join(process.env.HOME, ".grok");
+          const auth = JSON.parse(fs.readFileSync(path.join(home, "auth.json"), "utf8"));
+          if (Object.values(auth)[0].key !== "fixture-host-key") process.exit(1);
+          console.log(JSON.stringify({ type: "end", stopReason: "EndTurn", sessionId: "host-login" }));
+        `], { env: { ...process.env, ...options.env }, encoding: "utf8" });
+        return { ...makeSuccessfulRunResult(), stdout };
+      });
+
+      const result = await execute(ctx);
+
+      expect(result.exitCode).toBe(0);
+      expect(result.sessionId).toBe("host-login");
+      expect(await fs.readdir(companyHome)).toEqual([]);
+      expect(await fs.readFile(path.join(hostHome, "auth.json"), "utf8")).toBe(auth);
+    });
+
+    it("pins GROK_HOME to the company home when that home has usable auth", async () => {
+      const companyHome = resolveManagedGrokHomeDir(process.env, "company-1");
+      await fs.mkdir(companyHome, { recursive: true });
+      await fs.writeFile(
+        path.join(companyHome, "auth.json"),
+        grokAuth({ key: "local-key", expiresAt: NEWER_EXPIRY }),
+        "utf8",
+      );
+
+      let seenEnv: Record<string, string> = {};
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        seenEnv = options.env;
+        return makeSuccessfulRunResult();
+      });
+
+      await execute(await makeCtx("run-subscription-home-seeded", await makeTempRoot()));
+      expect(seenEnv.GROK_HOME).toBe(companyHome);
+    });
+
+    it.each(["{invalid", "{}", JSON.stringify({ [GROK_IDENTITY]: { key: "incomplete" } })])(
+      "uses host login when company auth is unusable (%s)",
+      async (contents) => {
+        const companyHome = resolveManagedGrokHomeDir(process.env, "company-1");
+        await fs.mkdir(companyHome, { recursive: true });
+        await fs.writeFile(path.join(companyHome, "auth.json"), contents);
+        runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+
+        await execute(await makeCtx("run-unusable-company-auth", await makeTempRoot()));
+
+        expect(runProcessMock.mock.calls[0][4].env.GROK_HOME).toBeUndefined();
+        expect(await fs.readFile(path.join(companyHome, "auth.json"), "utf8")).toBe(contents);
+      },
+    );
+
+    it.each(["inherited", "configured"])("preserves the %s host GROK_HOME fallback", async (source) => {
+      const hostHome = await makeTempRoot();
+      const ctx = await makeCtx("run-custom-host-home", await makeTempRoot());
+      if (source === "inherited") process.env.GROK_HOME = hostHome;
+      else ctx.config.env = { GROK_HOME: hostHome };
+      runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+
+      await execute(ctx);
+
+      // Command resolution receives the merged child environment, including
+      // inherited values that are absent from the explicit spawn overrides.
+      const commandCall = ensureCommandMock.mock.calls[0] as unknown as [unknown, unknown, unknown, Record<string, string>];
+      expect(commandCall[3].GROK_HOME).toBe(hostHome);
+    });
+
+    it("uses company login when an explicit empty API key overrides an inherited key", async () => {
+      process.env.XAI_API_KEY = "host-api-key";
+      process.env.GROK_HOME = await makeTempRoot();
+      const companyHome = resolveManagedGrokHomeDir(process.env, "company-1");
+      await fs.mkdir(companyHome, { recursive: true });
+      await fs.writeFile(path.join(companyHome, "auth.json"), grokAuth({ key: "company-key", expiresAt: NEWER_EXPIRY }));
+      const ctx = await makeCtx("run-cleared-host-api-key", await makeTempRoot());
+      ctx.config.env = { XAI_API_KEY: "" };
+      runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+
+      const result = await execute(ctx);
+
+      expect(runProcessMock.mock.calls[0][4].env.GROK_HOME).toBe(companyHome);
+      expect(result.billingType).toBe("subscription");
+    });
+
+    it("leaves GROK_HOME unset when XAI_API_KEY exists", async () => {
+      let seenEnv: Record<string, string> = {};
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        seenEnv = options.env;
+        return makeSuccessfulRunResult();
+      });
+
       process.env.XAI_API_KEY = "test-key";
       await execute(await makeCtx("run-api-home", await makeTempRoot()));
       expect(seenEnv.GROK_HOME).toBeUndefined();
-    } finally {
-      if (previousApiKey === undefined) delete process.env.XAI_API_KEY;
-      else process.env.XAI_API_KEY = previousApiKey;
-    }
+    });
+
+    it("pins GROK_HOME for a managed AI connection even when the home has no usable auth", async () => {
+      process.env.GROK_HOME = await makeTempRoot();
+      process.env.XAI_API_KEY = "inherited-host-key";
+      let seenEnv: Record<string, string> = {};
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        seenEnv = options.env;
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-connection-home", await makeTempRoot());
+      ctx.config = {
+        ...ctx.config,
+        managedAiConnection: true,
+        env: { GROK_HOME: "/connection/grok-home" },
+      };
+      await execute(ctx);
+      expect(seenEnv.GROK_HOME).toBe("/connection/grok-home");
+    });
   });
 
   it("passes an explicitly configured permissionMode through to the CLI", async () => {
@@ -492,6 +918,30 @@ describe("grok_local execute", () => {
       expect(seenEnv.GROK_HOME).toBe("/remote/workspace/.paperclip-runtime/grok/home");
     });
 
+    it("stages an empty company home instead of a configured host login for remote runs", async () => {
+      delete process.env.XAI_API_KEY;
+      mocks.state.isRemote = true;
+      const hostHome = await makeTempRoot();
+      await fs.writeFile(path.join(hostHome, "auth.json"), grokAuth({ key: "host-only", expiresAt: NEWER_EXPIRY }));
+      const ctx = await makeCtx("run-remote-empty-company", await makeTempRoot());
+      ctx.config.env = { GROK_HOME: hostHome };
+      let stagedEntries: string[] | undefined;
+      prepareRuntimeMock.mockImplementationOnce(async (input) => {
+        stagedEntries = await fs.readdir(input.assets![0].localDir);
+        return {
+          workspaceRemoteDir: "/remote/workspace",
+          assetDirs: { home: "/remote/workspace/.paperclip-runtime/grok/home" },
+          restoreWorkspace: async () => {},
+        };
+      });
+      runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+
+      await execute(ctx);
+
+      expect(stagedEntries).toEqual([]);
+      expect(runProcessMock.mock.calls[0][4].env.GROK_HOME).toBe("/remote/workspace/.paperclip-runtime/grok/home");
+    });
+
     it("uses the fallback remote path when assetDirs.home is absent", async () => {
       delete process.env.XAI_API_KEY;
       mocks.state.isRemote = true;
@@ -508,6 +958,53 @@ describe("grok_local execute", () => {
       expect(seenEnv.GROK_HOME).toBe(
         "/remote/fallback-workspace/.paperclip-runtime/grok/home",
       );
+    });
+
+    it("stages no auth and sets no GROK_HOME in native SSH mode", async () => {
+      delete process.env.XAI_API_KEY;
+      const previousHome = process.env.GROK_HOME;
+      process.env.GROK_HOME = "/tmp/controller-grok-home";
+      mocks.state.isRemote = true;
+      const ctx = await makeCtx("run-remote-native", await makeTempRoot());
+      ctx.config.remoteCredentials = "native";
+      let seenEnv: Record<string, string> = {};
+      runProcessMock.mockImplementation(async (_runId, _target, _command, _args, options) => {
+        seenEnv = options.env;
+        return makeSuccessfulRunResult();
+      });
+
+      try {
+        await execute(ctx);
+        expect(prepareRuntimeMock).toHaveBeenCalledTimes(1);
+        expect((prepareRuntimeMock.mock.calls[0][0] as { assets?: unknown }).assets).toBeUndefined();
+        expect(seenEnv.GROK_HOME).toBeUndefined();
+
+        const remoteHome = "/home/user/.grok";
+        ctx.config.env = { GROK_HOME: remoteHome };
+        prepareRuntimeMock.mockClear();
+        await execute(ctx);
+        expect((prepareRuntimeMock.mock.calls[0][0] as { assets?: unknown }).assets).toBeUndefined();
+        expect(runProcessMock.mock.calls.at(-1)?.[4].env.GROK_HOME).toBe(remoteHome);
+      } finally {
+        if (previousHome === undefined) delete process.env.GROK_HOME;
+        else process.env.GROK_HOME = previousHome;
+      }
+    });
+
+    it("keeps the managed home asset when remoteCredentials is managed", async () => {
+      delete process.env.XAI_API_KEY;
+      mocks.state.isRemote = true;
+      await seedHostGrokAuth(JSON.stringify({ live: "token" }));
+      const ctx = await makeCtx("run-remote-managed-explicit", await makeTempRoot());
+      ctx.config.remoteCredentials = "managed";
+      runProcessMock.mockResolvedValue(makeSuccessfulRunResult());
+
+      await execute(ctx);
+
+      const { assets } = prepareRuntimeMock.mock.calls[0][0] as { assets?: Array<{ key: string; restore?: unknown }> };
+      expect(assets).toHaveLength(1);
+      expect(assets?.[0]?.key).toBe("home");
+      expect(typeof assets?.[0]?.restore).toBe("function");
     });
 
     it("passes no home asset and sets no GROK_HOME in a remote API-key run", async () => {
@@ -581,12 +1078,84 @@ describe("grok_local execute", () => {
       expect(await pathExists(stagedDir)).toBe(false);
     });
 
-    it("removes the staged home when the workspace restore rejects during teardown", async () => {
+    it("keeps collection failure separate from a successful workspace restore", async () => {
+      delete process.env.XAI_API_KEY;
+      mocks.state.isRemote = true;
+      await seedHostGrokAuth("{}");
+      const collectionError = new Error("instruction collection failed");
+      const order: string[] = [];
+      let stagedDir = "";
+      runProcessMock.mockImplementation(async (_run, _target, _command, _args, options) => {
+        options.onProcessStopped();
+        return makeSuccessfulRunResult();
+      });
+      prepareRuntimeMock.mockImplementationOnce(async (input: { assets?: Array<{ localDir: string }> }) => {
+        stagedDir = input.assets?.[0]?.localDir ?? "";
+        return {
+          workspaceRemoteDir: "/remote/workspace",
+          assetDirs: { home: "/remote/workspace/.paperclip-runtime/grok/home" },
+          restoreWorkspace: async () => { order.push("restore"); },
+        };
+      });
+      const ctx = await makeCtx("run-collection-reject", await makeTempRoot());
+      ctx.onProviderStopped = async () => { order.push("collect"); throw collectionError; };
+      const result = await execute(ctx);
+      expect(result.errorCode).toBe("instruction_collection_failed");
+      expect(result.resultJson?.instructionCollectionFailure).toBe("collection_failed");
+      expect(result.resultJson?.workspaceRestoreFailure).toBeUndefined();
+      expect(order).toEqual(["collect", "restore"]);
+      expect(stagedDir).not.toBe("");
+      expect(await pathExists(stagedDir)).toBe(false);
+    });
+
+    it.each([0, 2])("preserves provider output when collection and restore both fail after exit %s", async (exitCode) => {
+      delete process.env.XAI_API_KEY;
+      mocks.state.isRemote = true;
+      await seedHostGrokAuth("{}");
+      runProcessMock.mockImplementation(async (_run, _target, _command, _args, options) => {
+        options.onProcessStopped();
+        return {
+          ...makeSuccessfulRunResult(), exitCode,
+          stderr: exitCode ? "Model request failed." : "",
+          stdout: [JSON.stringify({ type: "text", data: "Saved output." }), JSON.stringify({
+            type: "end", sessionId: "sess-1", requestId: "req-1", stopReason: "EndTurn",
+            usage: { input_tokens: 4, output_tokens: 9 },
+          })].join("\n"),
+        };
+      });
+      prepareRuntimeMock.mockImplementationOnce(async () => ({
+        workspaceRemoteDir: "/remote/workspace",
+        assetDirs: { home: "/remote/workspace/.paperclip-runtime/grok/home" },
+        restoreWorkspace: async () => { throw new Error("restore failed"); },
+      }));
+      const ctx = await makeCtx("run-collection-and-restore-reject", await makeTempRoot());
+      ctx.onProviderStopped = async () => { throw new Error("instruction collection failed"); };
+      const result = await execute(ctx);
+      expect(result).toMatchObject({
+        errorCode: "workspace_restore_failed", exitCode, sessionId: "sess-1", summary: "Saved output.",
+        usage: { inputTokens: 4, outputTokens: 9 },
+        resultJson: { instructionCollectionFailure: "collection_failed", workspaceRestoreFailure: "restore_failed",
+          requestId: "req-1", finalResponseRecorded: true, executionBeforeRestore: { exitCode } },
+      });
+      expect(result.errorMessage).toContain("Instruction collection failed");
+      if (exitCode) expect(result.errorMessage).toContain("Model request failed.");
+    });
+
+    it.each(["completed", "failed", "timed_out"])("preserves %s output and removes the staged home when restore fails", async (state) => {
       delete process.env.XAI_API_KEY;
       mocks.state.isRemote = true;
       await seedHostGrokAuth("{}");
       let stagedDir = "";
-      runProcessMock.mockImplementation(async () => makeSuccessfulRunResult());
+      runProcessMock.mockImplementation(async () => ({
+        ...makeSuccessfulRunResult(),
+        exitCode: state === "failed" ? 2 : 0,
+        timedOut: state === "timed_out",
+        stderr: state === "failed" ? "Model request failed." : "",
+        stdout: [JSON.stringify({ type: "text", data: "Saved output." }), JSON.stringify({
+          type: "end", sessionId: "sess-1", requestId: "req-1", stopReason: state === "completed" ? "EndTurn" : null,
+          usage: { input_tokens: 4, output_tokens: 9 },
+        })].join("\n"),
+      }));
       prepareRuntimeMock.mockImplementationOnce(async (input: { assets?: Array<{ localDir: string }> }) => {
         stagedDir = input.assets?.[0]?.localDir ?? "";
         return {
@@ -598,9 +1167,17 @@ describe("grok_local execute", () => {
         };
       });
 
-      await expect(execute(await makeCtx("run-remote-teardown-restore-reject", await makeTempRoot()))).rejects.toThrow(
-        "restore failed",
-      );
+      const result = await execute(await makeCtx("run-remote-teardown-restore-reject", await makeTempRoot()));
+      expect(result).toMatchObject({
+        errorCode: "workspace_restore_failed",
+        sessionId: "sess-1",
+        summary: "Saved output.",
+        usage: { inputTokens: 4, outputTokens: 9 },
+        resultJson: { workspaceRestoreFailure: "restore_failed", requestId: "req-1", finalResponseRecorded: state === "completed",
+          executionBeforeRestore: { exitCode: state === "failed" ? 2 : 0, timedOut: state === "timed_out" } },
+      });
+      if (state === "failed") expect(result.errorMessage).toContain("Model request failed.");
+      if (state === "timed_out") expect(result.errorMessage).toContain("Timed out after");
 
       expect(stagedDir).not.toBe("");
       expect(await pathExists(stagedDir)).toBe(false);
@@ -686,6 +1263,63 @@ describe("grok_local execute", () => {
       expect(await fs.readFile(path.join(hostGrokHome, "auth.json"), "utf8")).toBe(
         grokAuth({ key: "host-key", expiresAt: OLDER_EXPIRY }),
       );
+    });
+
+    it("delivers the owned assignment and ordered wake comments through --single", async () => {
+      const root = await makeTempRoot();
+      const fixture = createPromptContextFixture();
+      let deliveredPrompt = "";
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
+        deliveredPrompt = String(args.at(-1) ?? "");
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-context-ownership", root);
+      ctx.context = fixture;
+
+      await execute(ctx);
+
+      expect(deliveredPrompt).toContain(fixture.paperclipTaskMarkdownAssignment);
+      expect(deliveredPrompt.indexOf("Append the same ledger entry.")).toBeLessThan(
+        deliveredPrompt.lastIndexOf("Append the same ledger entry."),
+      );
+      expect(deliveredPrompt.indexOf("comment-first")).toBeLessThan(
+        deliveredPrompt.indexOf("comment-second"),
+      );
+      expect(deliveredPrompt.indexOf("comment-second")).toBeLessThan(
+        deliveredPrompt.indexOf("comment-scope"),
+      );
+      expect(deliveredPrompt).toContain("Change the final scope to the launch checklist.");
+    });
+
+    it("retries a stale session with the full assignment and wake context", async () => {
+      const root = await makeTempRoot();
+      const fixture = createPromptContextFixture();
+      const prompts: string[] = [];
+      runProcessMock.mockImplementation(async (_runId, _target, _command, args) => {
+        prompts.push(String(args.at(-1) ?? ""));
+        if (prompts.length === 1) {
+          return { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "unknown session sess-stale" };
+        }
+        return makeSuccessfulRunResult();
+      });
+
+      const ctx = await makeCtx("run-grok-recovery-context", root);
+      ctx.runtime = {
+        sessionId: "sess-stale",
+        sessionParams: { sessionId: "sess-stale", cwd: root },
+        sessionDisplayId: "sess-stale",
+        taskKey: null,
+      };
+      ctx.context = fixture;
+      const result = await execute(ctx);
+
+      expect(result.exitCode).toBe(0);
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).toContain(fixture.paperclipTaskMarkdownAssignmentCompact);
+      expect(prompts[1]).toContain(fixture.paperclipTaskMarkdownAssignment);
+      expect(prompts[1]).toContain("comment-first");
+      expect(prompts[1]).toContain("comment-scope");
     });
   });
 });

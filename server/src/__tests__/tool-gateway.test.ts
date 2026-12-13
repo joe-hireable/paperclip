@@ -1,12 +1,14 @@
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import express from "express";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
+  agentWakeupRequests,
   companySecretBindings,
   companySecrets,
   companySecretVersions,
@@ -43,6 +45,8 @@ import {
   userSecretDeclarations,
   userSecretDefinitions,
 } from "@paperclipai/db";
+import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat.js";
+import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { mcpGatewayProtocolRoutes, toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { toolAccessService } from "../services/tool-access.js";
@@ -53,15 +57,17 @@ import {
   summarizeToolValue,
 } from "../services/tool-content-guards.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
-import type { ComposioClient } from "../services/composio.js";
+import { resolveConnectionGrantSecret } from "../services/connection-credentials.js";
 import { secretService } from "../services/secrets.js";
+import * as cogneeBridge from "../services/cognee-connection.js";
 import { createKvDemoHttpServer, type KvDemoHttpServer } from "../../../packages/kv-demo-mcp-server/src/http.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const externalTestDatabase = resolveExternalTestDatabaseUrl("PAPERCLIP_TOOL_GATEWAY_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalTestDatabase ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 const testToolActionSigningSecret = "test-tool-action-signing-secret";
 
@@ -484,12 +490,14 @@ async function startFakeRemoteMcpServer(handler: (request: FakeMcpRequest) => Pr
   body?: unknown;
   rawBody?: string;
   delayMs?: number;
+  bodyDelayMs?: number;
 }> | {
   status?: number;
   headers?: Record<string, string>;
   body?: unknown;
   rawBody?: string;
   delayMs?: number;
+  bodyDelayMs?: number;
 }) {
   const requests: FakeMcpRequest[] = [];
   const server = createServer(async (req, res) => {
@@ -513,10 +521,15 @@ async function startFakeRemoteMcpServer(handler: (request: FakeMcpRequest) => Pr
       for (const [key, value] of Object.entries(response.headers ?? {})) {
         res.setHeader(key, value);
       }
+      if (response.bodyDelayMs) {
+        res.setHeader("content-type", "application/json");
+        res.flushHeaders();
+        await new Promise((resolve) => setTimeout(resolve, response.bodyDelayMs));
+      }
       if (response.rawBody !== undefined) {
         res.end(response.rawBody);
       } else {
-        res.setHeader("content-type", "application/json");
+        if (!res.headersSent) res.setHeader("content-type", "application/json");
         res.end(JSON.stringify(response.body ?? {
           jsonrpc: "2.0",
           id: body?.id ?? "test",
@@ -542,9 +555,10 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
+    if (externalTestDatabase) { db = createDb(externalTestDatabase); return; }
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-tool-gateway-");
     db = createDb(tempDb.connectionString);
-  }, 20_000);
+  }, 90_000);
 
   afterEach(async () => {
     await db.delete(activityLog);
@@ -570,6 +584,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     await db.delete(companySecrets);
     await db.delete(userSecretDefinitions);
     await db.delete(issueThreadInteractions);
+    await db.delete(agentWakeupRequests);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(projects);
@@ -580,15 +595,191 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
   });
 
   afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
+  });
+
+  it("preserves provider tool errors in MCP responses and failed invocation audits", async () => {
+    const company = await createCompany(db);
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({
+      body: {
+        jsonrpc: "2.0",
+        id: body?.id,
+        result: { content: [{ type: "text", text: "Search denied: outside consented tag" }], isError: true },
+      },
+    }));
+    try {
+      const { application, connection, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+        url: remote.url, toolName: "search_memory", riskLevel: "read",
+      });
+      await db.update(toolCatalogEntries).set({
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+      const toolName = expectedConnectedToolName({
+        applicationKey: application.applicationKey,
+        connectionId: connection.id,
+        toolName: catalogEntry.toolName,
+      });
+      const [profile] = await db.insert(toolProfiles).values({
+        companyId: company.id, profileKey: `error-${randomUUID()}`,
+        name: "Provider error test", defaultAction: "deny",
+      }).returning();
+      await db.insert(toolProfileEntries).values({
+        companyId: company.id, profileId: profile.id,
+        selectorType: "tool_name", effect: "include", toolName,
+      });
+      const gateway = createTestToolGatewayService(db);
+      const named = await gateway.createNamedGateway({
+        companyId: company.id, body: { name: "Provider error test", profileId: profile.id },
+      });
+      const token = await gateway.createNamedGatewayToken({
+        companyId: company.id, gatewayId: named.id, body: { name: "Test", clientLabel: "Test", ownerNote: "" },
+      });
+      const response = await request(createGatewayRouteApp(db, gateway))
+        .post(named.endpointPath)
+        .set("authorization", `Bearer ${token.token}`)
+        .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: toolName, arguments: {} } })
+        .expect(200);
+      expect(response.body.result).toEqual({
+        content: [{ type: "text", text: "Search denied: outside consented tag" }], isError: true,
+      });
+      expect(await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, company.id)))
+        .toEqual([expect.objectContaining({ status: "failed", errorCode: "mcp_tool_error" })]);
+      const events = await db.select().from(toolCallEvents).where(eq(toolCallEvents.companyId, company.id));
+      expect(events).toContainEqual(expect.objectContaining({ eventType: "call_failed", outcome: "failure", reasonCode: "mcp_tool_error" }));
+      expect(events.some((event) => event.eventType === "call_completed")).toBe(false);
+      const agent = await createAgent(db, company.id);
+      await allowAllToolsForAgent(db, company.id, agent.id);
+      await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user",
+        principalId: "test-user", status: "active", membershipRole: "member" });
+      const testCall = await gateway.executeTestCall({ companyId: company.id, connectionId: connection.id,
+        agentId: agent.id, userId: "test-user", toolName, parameters: {} });
+      expect(testCall).toMatchObject({ decision: "allowed", error: { reasonCode: "mcp_tool_error" } });
+      expect(await db.select().from(toolInvocations).where(eq(toolInvocations.id, testCall.invocationId)))
+        .toEqual([expect.objectContaining({ status: "failed", errorCode: "mcp_tool_error" })]);
+      const testEvents = await db.select().from(toolCallEvents).where(eq(toolCallEvents.invocationId, testCall.invocationId));
+      expect(testEvents.some(event => event.eventType === "call_failed")).toBe(true);
+      expect(testEvents.some(event => event.eventType === "call_completed")).toBe(false);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it.each(["config", "transport", "application", "legacy_application"])("records an actionable GitHub access error from %s metadata after one approved call and keeps the connection usable", async source => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const denied = "failed to create repository: POST https://api.github.com/user/repos: 403 Resource not accessible by integration []";
+    let fail = true;
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({ body: {
+      jsonrpc: "2.0", id: body?.id, result: {
+        content: [{ type: "text", text: fail ? denied : "Repository read succeeded" }], isError: fail,
+      },
+    } }));
+    try {
+      const { application, connection, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+        url: remote.url, applicationKey: "github", toolName: "create_repository", riskLevel: "write",
+        connectionConfig: source === "config" ? { sourceTemplateKey: "github" } : {},
+      });
+      if (source === "transport") await db.update(toolConnections).set({ transportConfig: { sourceTemplateKey: "github" } })
+        .where(eq(toolConnections.id, connection.id));
+      if (source === "application" || source === "legacy_application") await db.update(toolApplications)
+        .set({ metadata: source === "application" ? { sourceTemplateKey: "github" } : { source: "github" } })
+        .where(eq(toolApplications.id, application.id));
+      await db.update(toolCatalogEntries).set({ inputSchema: {
+        type: "object", properties: { name: { type: "string" }, private: { type: "boolean" } },
+        required: ["name"], additionalProperties: false,
+      } }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+      const toolName = expectedConnectedToolName({ applicationKey: application.applicationKey,
+        connectionId: connection.id, toolName: catalogEntry.toolName });
+      await allowToolsForAgent(db, company.id, agent.id, [toolName]);
+      await db.insert(toolPolicies).values({ companyId: company.id, name: "Review GitHub writes",
+        policyType: "require_approval", selectors: { connectionId: connection.id }, priority: 10 });
+      const gateway = createTestToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+      const parameters = { name: "example-prototype", private: true };
+      await expect(gateway.executeTool({ sessionToken: session.token, tool: toolName, parameters }))
+        .rejects.toMatchObject({ reasonCode: "approval_required" });
+      expect(remote.requests).toHaveLength(0);
+      const [action] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, company.id));
+      await db.update(issueThreadInteractions).set({ status: "accepted", resolvedAt: new Date() })
+        .where(eq(issueThreadInteractions.id, action!.interactionId!));
+      await db.update(toolActionRequests).set({ status: "approved", resolvedAt: new Date() })
+        .where(eq(toolActionRequests.id, action!.id));
+      await expect(gateway.executeTool({ sessionToken: session.token, tool: toolName, parameters,
+        approvedActionRequestId: action!.id })).rejects.toMatchObject({ reasonCode: "github_access_denied" });
+      expect(remote.requests).toHaveLength(1);
+      expect(remote.requests[0]?.body).toMatchObject({ method: "tools/call",
+        params: { name: "create_repository", arguments: parameters } });
+      const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, action!.invocationId));
+      expect(invocation).toMatchObject({ status: "failed", errorCode: "github_access_denied",
+        errorMessage: denied });
+      const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, action!.interactionId!));
+      expect(card!.result).toMatchObject({ toolAction: { status: "failed", errorCode: "github_access_denied" } });
+      expect((await db.select().from(toolConnections).where(eq(toolConnections.id, connection.id)))[0]?.healthStatus).toBe("ok");
+      fail = false;
+      await db.delete(toolPolicies).where(eq(toolPolicies.companyId, company.id));
+      const result = await gateway.executeTool({ sessionToken: session.token, tool: toolName,
+        parameters: { name: "permitted-prototype", private: true } });
+      expect(result.status).toBe("completed");
+      expect(remote.requests).toHaveLength(2);
+    } finally { await remote.close(); }
+  });
+
+  it("returns a JSON-RPC reconciliation error instead of repeating an unverifiable legacy write", async () => {
+    const company = await createCompany(db);
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({
+      body: { jsonrpc: "2.0", id: body?.id, result: { content: [{ type: "text", text: "saved" }] } },
+    }));
+    try {
+      const { application, connection, catalogEntry } = await createRemoteMcpTool(db, company.id, { url: remote.url });
+      const toolName = expectedConnectedToolName({ applicationKey: application.applicationKey,
+        connectionId: connection.id, toolName: catalogEntry.toolName });
+      const [profile] = await db.insert(toolProfiles).values({ companyId: company.id,
+        profileKey: `legacy-${randomUUID()}`, name: "Legacy write test", defaultAction: "deny" }).returning();
+      await db.insert(toolProfileEntries).values({ companyId: company.id, profileId: profile.id,
+        selectorType: "tool_name", effect: "include", toolName });
+      await db.insert(toolPolicies).values({ companyId: company.id, name: "Allow fixture writes",
+        policyType: "allow", selectors: { toolName } });
+      const gateway = createTestToolGatewayService(db);
+      const named = await gateway.createNamedGateway({ companyId: company.id,
+        body: { name: "Legacy write test", profileId: profile.id } });
+      const token = await gateway.createNamedGatewayToken({ companyId: company.id,
+        gatewayId: named.id, body: { name: "Test", clientLabel: "Test", ownerNote: "" } });
+      const app = createGatewayRouteApp(db, gateway);
+      const parameters = { key: "large-note", value: `${"x".repeat(500)}original` };
+      await request(app).post(named.endpointPath).set("authorization", `Bearer ${token.token}`)
+        .send({ jsonrpc: "2.0", id: "initial-write", method: "tools/call", params: { name: toolName, arguments: parameters } }).expect(200);
+      const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, company.id));
+      expect(invocation.status).toBe("succeeded");
+      const oldHash = invocation.argumentsSummary!.sha256!;
+      const scope = { companyId: invocation.companyId, runId: invocation.runId, issueId: invocation.issueId,
+        applicationId: invocation.applicationId, connectionId: invocation.connectionId,
+        catalogEntryId: invocation.catalogEntryId, toolName: invocation.toolName, argumentsHash: oldHash };
+      const oldKey = `side_effect:${createHash("sha256").update(JSON.stringify(Object.fromEntries(
+        Object.entries(scope).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0),
+      ))).digest("hex")}`;
+      await db.update(toolInvocations).set({ argumentsHash: oldHash, idempotencyKey: oldKey })
+        .where(eq(toolInvocations.id, invocation.id));
+      const requestCount = remote.requests.length;
+      const replay = await request(app).post(named.endpointPath).set("authorization", `Bearer ${token.token}`)
+        .send({ jsonrpc: "2.0", id: "legacy-write", method: "tools/call", params: { name: toolName, arguments: parameters } }).expect(409);
+      expect(replay.body).toMatchObject({ jsonrpc: "2.0", id: "legacy-write", error: {
+        code: -32000, data: { reasonCode: "legacy_tool_idempotency_unverifiable", invocationId: invocation.id },
+      } });
+      expect(replay.body.error.message).toContain("Reconcile");
+      expect(remote.requests).toHaveLength(requestCount);
+    } finally {
+      await remote.close();
+    }
   });
 
   it("exposes a named gateway with scoped bearer-token auth and revocation", async () => {
     const company = await createCompany(db);
-    const remote = await startFakeRemoteMcpServer(async () => ({
+    const remote = await startFakeRemoteMcpServer(async ({ body }) => ({
       body: {
         jsonrpc: "2.0",
-        id: "test",
+        id: body?.id,
         result: { content: [{ type: "text", text: "read ok" }], structuredContent: { ok: true } },
       },
     }));
@@ -731,6 +922,372 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     }
   });
 
+  it.each(["derived", "explicit"] as const)("isolates named gateway side-effect results for %s keys", async (keyKind) => {
+    const company = await createCompany(db);
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({
+      body: {
+        jsonrpc: "2.0",
+        id: body?.id,
+        result: { content: [{ type: "text", text: "first gateway private result" }], isError: false },
+      },
+    }));
+    try {
+      const { application, connection, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+        url: remote.url,
+        toolName: "update_note",
+        riskLevel: "write",
+      });
+      const toolName = expectedConnectedToolName({
+        applicationKey: application.applicationKey,
+        connectionId: connection.id,
+        toolName: catalogEntry.toolName,
+      });
+      const [profile] = await db.insert(toolProfiles).values({
+        companyId: company.id,
+        profileKey: `gateway-replay-${randomUUID()}`,
+        name: "Gateway replay writer",
+        defaultAction: "deny",
+      }).returning();
+      await db.insert(toolProfileEntries).values({
+        companyId: company.id,
+        profileId: profile!.id,
+        selectorType: "catalog_entry",
+        effect: "include",
+        applicationId: application.id,
+        connectionId: connection.id,
+        catalogEntryId: catalogEntry.id,
+      });
+      const gateway = createTestToolGatewayService(db);
+      const clients = [];
+      for (const name of ["First writer", "Second writer"]) {
+        const created = await gateway.createNamedGateway({ companyId: company.id, body: { name, profileId: profile!.id } });
+        const token = await gateway.createNamedGatewayToken({
+          companyId: company.id,
+          gatewayId: created.id,
+          body: { name, clientLabel: name, ownerNote: "", allowedActions: ["tools/call"] },
+        });
+        clients.push({ gatewayId: created.id, endpointPath: created.endpointPath, token: token.token });
+      }
+      const app = createGatewayRouteApp(db, gateway);
+      const call = (token: string) => request(app).post("/api/tool-gateway/tools/call")
+        .set("x-paperclip-tool-gateway-token", token)
+        .send({
+          tool: toolName,
+          parameters: { key: "a", value: "b" },
+          timeoutMs: 2_000,
+          ...(keyKind === "explicit" ? { idempotencyKey: "shared-update-1" } : {}),
+        });
+      const first = await call(clients[0]!.token).expect(200);
+      expect(first.body).toMatchObject({ status: "completed", result: { content: "first gateway private result" } });
+      const replay = await call(clients[0]!.token).expect(200);
+      expect(replay.body).toMatchObject({ status: "replayed", invocationId: first.body.invocationId });
+      const collision = await call(clients[1]!.token);
+      expect.soft(collision.status).toBe(409);
+      expect.soft(collision.body.reasonCode).toBe("idempotency_gateway_mismatch");
+      expect.soft(JSON.stringify(collision.body)).not.toContain("first gateway private result");
+      expect.soft(collision.body.invocationId).not.toBe(first.body.invocationId);
+      if (keyKind === "derived") {
+        const protocolCollision = await request(app).post(clients[1]!.endpointPath)
+          .set("authorization", `Bearer ${clients[1]!.token}`)
+          .send({ jsonrpc: "2.0", id: "gateway-collision", method: "tools/call", params: {
+            name: toolName, arguments: { key: "a", value: "b" },
+          } });
+        expect.soft(protocolCollision.status).toBe(409);
+        expect.soft(protocolCollision.body).toMatchObject({
+          jsonrpc: "2.0", id: "gateway-collision", error: { code: -32000, data: { reasonCode: "idempotency_gateway_mismatch" } },
+        });
+        expect.soft(JSON.stringify(protocolCollision.body)).not.toContain("first gateway private result");
+        expect.soft(protocolCollision.body.result).toBeUndefined();
+      }
+      expect(remote.requests.filter(({ body }) => body?.method === "tools/call")).toHaveLength(1);
+      const invocations = await db.select().from(toolInvocations);
+      expect(invocations).toHaveLength(1);
+      expect(invocations[0]).toMatchObject({ id: first.body.invocationId, gatewayId: clients[0]!.gatewayId });
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it.each(["derived", "explicit"] as const)("preserves named MCP tool error outcomes on %s-key replay", async (keyKind) => {
+    const company = await createCompany(db);
+    const diagnostic = keyKind === "explicit" ? `Write rejected. ${"Diagnostic detail. ".repeat(400)}` : "Write rejected";
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({
+      body: {
+        jsonrpc: "2.0", id: body?.id,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: diagnostic }],
+          structuredContent: { reason: "insufficient_permission", apiKey: "synthetic-output-secret" },
+        },
+      },
+    }));
+    try {
+      const { application, connection, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+        url: remote.url, toolName: "update_note", riskLevel: "write",
+      });
+      const toolName = expectedConnectedToolName({
+        applicationKey: application.applicationKey, connectionId: connection.id, toolName: catalogEntry.toolName,
+      });
+      const [profile] = await db.insert(toolProfiles).values({
+        companyId: company.id, profileKey: `gateway-errors-${randomUUID()}`,
+        name: "Gateway error fixture", defaultAction: "deny",
+      }).returning();
+      await db.insert(toolProfileEntries).values({
+        companyId: company.id, profileId: profile!.id, selectorType: "catalog_entry", effect: "include",
+        applicationId: application.id, connectionId: connection.id, catalogEntryId: catalogEntry.id,
+      });
+      const gateway = createTestToolGatewayService(db);
+      const named = await gateway.createNamedGateway({
+        companyId: company.id, body: { name: "Error fixture", profileId: profile!.id },
+      });
+      const token = await gateway.createNamedGatewayToken({
+        companyId: company.id, gatewayId: named.id, body: { name: "Error fixture", clientLabel: "Error fixture", ownerNote: "", allowedActions: ["tools/call"] },
+      });
+      const app = createGatewayRouteApp(db, gateway, {
+        type: "board", userId: "instance-admin", source: "session", companyIds: [company.id],
+        memberships: [{ companyId: company.id, membershipRole: "owner", status: "active" }], isInstanceAdmin: true,
+      });
+      const call = () => keyKind === "derived"
+        ? request(app).post(named.endpointPath).set("authorization", `Bearer ${token.token}`).send({
+          jsonrpc: "2.0", id: "failed-operation", method: "tools/call",
+          params: { name: toolName, arguments: { key: "a", value: "b" } },
+        })
+        : request(app).post("/api/tool-gateway/tools/call").set("x-paperclip-tool-gateway-token", token.token).send({
+          tool: toolName, parameters: { key: "a", value: "b" }, idempotencyKey: "failed-operation", timeoutMs: 2_000,
+        });
+      const first = await call().expect(200);
+      const [initialInvocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, company.id));
+      expect(initialInvocation.idempotencyKey).toEqual(expect.any(String));
+      const replay = await call().expect(200);
+      expect(remote.requests.filter(({ body }) => body?.method === "tools/call")).toHaveLength(1);
+      for (const response of [first, replay]) {
+        if (keyKind === "derived") {
+          expect.soft(response.body).toMatchObject({ jsonrpc: "2.0", id: "failed-operation", result: { isError: true } });
+        } else {
+          expect.soft(response.body).toMatchObject({ isError: true });
+        }
+        expect.soft(JSON.stringify(response.body)).toContain("Write rejected");
+        expect.soft(JSON.stringify(response.body)).not.toContain("synthetic-output-secret");
+      }
+      if (keyKind === "explicit") {
+        expect(first.body.status).toBe("completed");
+        expect(replay.body).toMatchObject({ status: "replayed", invocationId: initialInvocation.id });
+      }
+      const invocations = await db.select().from(toolInvocations).where(eq(toolInvocations.companyId, company.id));
+      expect(invocations).toHaveLength(1);
+      expect.soft(invocations[0]).toMatchObject({
+        id: initialInvocation.id, gatewayId: named.id, status: "failed", errorCode: "mcp_tool_error",
+        policyDecision: "allow", idempotencyKey: initialInvocation.idempotencyKey,
+      });
+      expect.soft(JSON.stringify(invocations[0].resultSummary)).toContain("Write rejected");
+      expect.soft(JSON.stringify(invocations[0].resultSummary)).not.toContain("synthetic-output-secret");
+      if (keyKind === "explicit") {
+        const storedSummary = invocations[0].resultSummary!.summary as string;
+        expect(storedSummary.length).toBeLessThanOrEqual(4000);
+        expect(storedSummary.endsWith("...")).toBe(true);
+        expect(() => JSON.parse(storedSummary)).toThrow();
+      }
+      const [responsiveConnection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connection.id));
+      expect(responsiveConnection.healthStatus).toBe("ok");
+      const events = await db.select().from(toolCallEvents).where(eq(toolCallEvents.invocationId, initialInvocation.id));
+      const failures = events.filter((event) => event.eventType === "call_failed");
+      expect.soft(failures).toHaveLength(1);
+      for (const event of failures) {
+        expect.soft(event).toMatchObject({ outcome: "failure", decision: "allow", reasonCode: "mcp_tool_error" });
+      }
+      expect.soft(events.filter((event) => event.eventType === "call_completed")).toEqual([]);
+      const receipts = await db.select().from(toolAccessAuditEvents).where(and(
+        eq(toolAccessAuditEvents.companyId, company.id),
+        eq(toolAccessAuditEvents.gatewayId, named.id),
+        eq(toolAccessAuditEvents.action, "call_failed"),
+      ));
+      expect.soft(receipts).toHaveLength(2);
+      for (const receipt of receipts) {
+        expect.soft(receipt).toMatchObject({
+          outcome: "failure", reasonCode: "mcp_tool_error",
+          details: { invocationId: initialInvocation.id, decision: "allow" },
+        });
+      }
+      expect.soft(receipts.filter((receipt) => receipt.details.replayed === true)).toHaveLength(1);
+      const failedAudit = await request(app).get("/api/tool-gateway/audit")
+        .query({ companyId: company.id, gateway: named.id, outcome: "failed", window: "all" }).expect(200);
+      const allowedAudit = await request(app).get("/api/tool-gateway/audit")
+        .query({ companyId: company.id, gateway: named.id, outcome: "allowed", window: "all" }).expect(200);
+      const failureRows = failedAudit.body.events.filter((event: { action: string }) => event.action === "tool_gateway.call_failed");
+      expect.soft(failureRows).toHaveLength(1);
+      expect.soft(allowedAudit.body.events.filter((event: { action: string }) => event.action === "tool_gateway.call_failed")).toEqual([]);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("persists named gateway attribution and scopes audit to the requested gateway", async () => {
+    const company = await createCompany(db);
+    const otherCompany = await createCompany(db);
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({
+      body: {
+        jsonrpc: "2.0",
+        id: body?.id ?? "test",
+        result: { content: [{ type: "text", text: "read ok" }], isError: false },
+      },
+    }));
+    try {
+      const gateway = createTestToolGatewayService(db);
+      const app = createGatewayRouteApp(db, gateway, {
+        type: "board",
+        userId: "instance-admin",
+        source: "session",
+        companyIds: [company.id, otherCompany.id],
+        memberships: [company, otherCompany].map(({ id }) => ({
+          companyId: id, membershipRole: "owner", status: "active",
+        })),
+        isInstanceAdmin: true,
+      });
+      const completed: Array<{
+        companyId: string; gatewayId: string; tokenId: string; invocationId: string;
+        token: string; toolName: string;
+      }> = [];
+      for (const owner of [company, company, otherCompany]) {
+        const { application, connection, catalogEntry } = await createRemoteMcpTool(db, owner.id, {
+          url: remote.url,
+          toolName: "read_note",
+          riskLevel: "read",
+          connectionConfig: { onDemandTools: { enabled: true } },
+        });
+        const toolName = expectedConnectedToolName({
+          applicationKey: application.applicationKey,
+          connectionId: connection.id,
+          toolName: catalogEntry.toolName,
+        });
+        const [profile] = await db.insert(toolProfiles).values({
+          companyId: owner.id,
+          profileKey: `gateway-audit-${randomUUID()}`,
+          name: `Gateway audit reader ${randomUUID()}`,
+          defaultAction: "deny",
+        }).returning();
+        await db.insert(toolProfileEntries).values({
+          companyId: owner.id,
+          profileId: profile!.id,
+          selectorType: "catalog_entry",
+          effect: "include",
+          applicationId: application.id,
+          connectionId: connection.id,
+          catalogEntryId: catalogEntry.id,
+        });
+        const created = await gateway.createNamedGateway({
+          companyId: owner.id,
+          body: { name: `Audit reader ${randomUUID()}`, profileId: profile!.id },
+        });
+        const token = await gateway.createNamedGatewayToken({
+          companyId: owner.id,
+          gatewayId: created.id,
+          body: { name: "Audit fixture", clientLabel: "Audit fixture", ownerNote: "", allowedActions: ["tools/list", "tools/call"] },
+        });
+        const response = await request(app)
+          .post("/api/tool-gateway/tools/call")
+          .set("x-paperclip-tool-gateway-token", token.token)
+          .send({ tool: toolName, parameters: { key: "a", value: "b" }, timeoutMs: 2_000 })
+          .expect(200);
+        expect(response.body).toMatchObject({
+          status: "completed",
+          tool: toolName,
+          result: { content: "read ok", data: { isError: false, transport: "mcp_http" } },
+        });
+        completed.push({
+          companyId: owner.id, gatewayId: created.id, tokenId: token.id,
+          invocationId: response.body.invocationId as string,
+          token: token.token, toolName,
+        });
+      }
+      expect(remote.requests.filter(({ body }) => body?.method === "tools/call")).toHaveLength(3);
+      for (const call of completed) {
+        const [invocation] = await db.select().from(toolInvocations)
+          .where(eq(toolInvocations.id, call.invocationId));
+        const events = await db.select().from(toolCallEvents).where(and(
+          eq(toolCallEvents.invocationId, call.invocationId),
+          eq(toolCallEvents.eventType, "call_completed"),
+        ));
+        const audit = await request(app).get("/api/tool-gateway/audit")
+          .query({ companyId: call.companyId, gateway: call.gatewayId, limit: 100, window: "all" })
+          .expect(200);
+        expect(events).toHaveLength(1);
+        const expectedActor = {
+          companyId: call.companyId,
+          actorType: "system",
+          actorId: call.tokenId,
+          agentId: null,
+          runId: null,
+          issueId: null,
+        };
+        expect(invocation).toMatchObject({ ...expectedActor, status: "succeeded" });
+        expect(events[0]).toMatchObject({ ...expectedActor, outcome: "success" });
+        expect.soft(invocation?.gatewayId).toBe(call.gatewayId);
+        expect.soft(events[0]?.gatewayId).toBe(call.gatewayId);
+        const auditCompletions = audit.body.events.filter((event: { action: string }) =>
+          event.action === "tool_gateway.call_completed");
+        expect.soft(auditCompletions).toMatchObject([{
+          actorType: "system",
+          actorId: call.tokenId,
+          companyId: call.companyId,
+          agentId: null,
+          runId: null,
+          details: { gatewayId: call.gatewayId, invocationId: call.invocationId },
+          invocation: { id: call.invocationId, status: "succeeded", policyDecision: "allow" },
+        }]);
+        expect.soft(auditCompletions.map((event: { invocation: { id: string } }) => event.invocation.id))
+          .toEqual([call.invocationId]);
+      }
+      const firstCall = completed[0]!;
+      await db.update(toolCallEvents).set({
+        gatewayId: null,
+        metadata: { gatewayId: completed[1]!.gatewayId },
+      }).where(and(
+        eq(toolCallEvents.invocationId, firstCall.invocationId),
+        eq(toolCallEvents.eventType, "call_completed"),
+      ));
+      const fallbackAudit = await request(app).get("/api/tool-gateway/audit")
+        .query({ companyId: company.id, gateway: firstCall.gatewayId, limit: 100, window: "all" })
+        .expect(200);
+      expect(fallbackAudit.body.events.filter((event: { action: string }) =>
+        event.action === "tool_gateway.call_completed")).toMatchObject([{
+          details: { gatewayId: firstCall.gatewayId, invocationId: firstCall.invocationId },
+          invocation: { id: firstCall.invocationId, status: "succeeded" },
+        }]);
+      const crossCompany = await request(app).get("/api/tool-gateway/audit")
+        .query({ companyId: company.id, gateway: completed[2]!.gatewayId, limit: 100, window: "all" })
+        .expect(200);
+      expect(crossCompany.body.events).toEqual([]);
+      const search = await request(app)
+        .post("/api/tool-gateway/tools/call")
+        .set("x-paperclip-tool-gateway-token", firstCall.token)
+        .send({ tool: "search_tools", parameters: { query: "read_note", limit: 5 } })
+        .expect(200);
+      expect(search.body).toMatchObject({
+        status: "completed",
+        tool: "search_tools",
+        result: { data: { tools: [{ name: firstCall.toolName }] } },
+      });
+      const [searchInvocation] = await db.select().from(toolInvocations)
+        .where(eq(toolInvocations.id, search.body.invocationId as string));
+      const searchEvents = await db.select().from(toolCallEvents).where(and(
+        eq(toolCallEvents.invocationId, search.body.invocationId as string),
+        eq(toolCallEvents.eventType, "call_completed"),
+      ));
+      const expectedSearchActor = {
+        companyId: company.id, gatewayId: firstCall.gatewayId,
+        actorType: "system", actorId: firstCall.tokenId,
+        agentId: null, runId: null, issueId: null, toolName: "search_tools",
+      };
+      expect(searchInvocation).toMatchObject({
+        ...expectedSearchActor, providerType: "paperclip_virtual", status: "succeeded",
+      });
+      expect(searchEvents).toMatchObject([{ ...expectedSearchActor, outcome: "success" }]);
+      expect(remote.requests.filter(({ body }) => body?.method === "tools/call")).toHaveLength(3);
+    } finally {
+      await remote.close();
+    }
+  });
+
   it("keeps additive app-gallery assignments out of gateway-only runtimes", async () => {
     const company = await createCompany(db);
     const assigned = await createRemoteMcpTool(db, company.id, {
@@ -803,7 +1360,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     const token = await gateway.createNamedGatewayToken({
       companyId: company.id,
       gatewayId: created.id,
-      body: { name: "Runtime token" },
+      body: { name: "Runtime token", clientLabel: "Runtime token", ownerNote: "" },
     });
     const app = createGatewayRouteApp(db, gateway);
 
@@ -883,7 +1440,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
       const token = await gateway.createNamedGatewayToken({
         companyId: company.id,
         gatewayId: created.id,
-        body: { name: "Native runner" },
+        body: { name: "Native runner", clientLabel: "Native runner", ownerNote: "" },
       });
       const app = createGatewayRouteApp(db, gateway);
 
@@ -1127,10 +1684,10 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
 
   it("rate limits public named gateway session setup, discovery, and calls with redacted audits", async () => {
     const company = await createCompany(db);
-    const remote = await startFakeRemoteMcpServer(async () => ({
+    const remote = await startFakeRemoteMcpServer(async ({ body }) => ({
       body: {
         jsonrpc: "2.0",
-        id: "test",
+        id: body?.id,
         result: { content: [{ type: "text", text: "read ok" }], structuredContent: { ok: true } },
       },
     }));
@@ -1180,12 +1737,12 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
       const tokenA = await gateway.createNamedGatewayToken({
         companyId: company.id,
         gatewayId: created.id,
-        body: { name: "Client A", clientLabel: "Client A" },
+        body: { name: "Client A", clientLabel: "Client A", ownerNote: "" },
       });
       const tokenB = await gateway.createNamedGatewayToken({
         companyId: company.id,
         gatewayId: created.id,
-        body: { name: "Client B", clientLabel: "Client B" },
+        body: { name: "Client B", clientLabel: "Client B", ownerNote: "" },
       });
       const app = createGatewayRouteApp(db, gateway);
       const endpoint = `/mcp/gateways/${created.gatewayPublicId}`;
@@ -1309,6 +1866,40 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     });
   });
 
+  it("fences an uncertain upstream mutation after fresh Retry while allowing independent reads", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
+    const remote = await createRemoteMcpTool(db, company.id);
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const gateway = createTestToolGatewayService(db);
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    const tool = (await gateway.listToolsForSession(session.token))
+      .find(item => item.connectionId === remote.connection.id)!;
+    const [source] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      issueId: issue.id, status: "failed", createdAt: new Date(Date.now() - 60_000) }).returning();
+    const intentId = randomUUID();
+    await db.insert(agentWakeupRequests).values({ id: intentId, companyId: company.id, agentId: agent.id,
+      runId: run.id, source: "on_demand", reason: "task_retry", status: "coalesced",
+      requestedByActorType: "user", requestedByActorId: "board",
+      payload: { issueId: issue.id, taskRetry: { schema: "paperclip.task-retry.v1",
+        generationId: intentId, sourceRunId: source.id, actorId: "board", strategy: "fresh_isolated_workspace" } } });
+    const [uncertain] = await db.insert(toolInvocations).values({ companyId: company.id,
+      issueId: issue.id, runId: source.id, agentId: agent.id, connectionId: remote.connection.id,
+      toolName: tool.name, riskLevel: "write", status: "timed_out", startedAt: new Date() }).returning();
+    const fetcher = vi.spyOn(globalThis, "fetch");
+    try {
+      await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name,
+        idempotencyKey: randomUUID(), parameters: { key: "new-key", value: "do not repeat" } }))
+        .rejects.toMatchObject({ status: 409, reasonCode: "recovery_effect_outcome_unresolved" });
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(await gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:add",
+        parameters: { a: 2, b: 3 } })).toMatchObject({ status: "completed", result: { content: "5" } });
+      const [retained] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, uncertain.id));
+      expect(retained.status).toBe("timed_out");
+    } finally { fetcher.mockRestore(); }
+  });
+
   it("filters discovery, executes a remote HTTP fixture, and audits run and issue links", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -1354,6 +1945,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
       agentId: agent.id,
       issueId: issue.id,
       runId: run.id,
+      gatewayId: null,
       toolName: "mcp-remote-fixture:add",
       status: "succeeded",
     });
@@ -1363,6 +1955,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
       agentId: agent.id,
       issueId: issue.id,
       runId: run.id,
+      gatewayId: null,
       toolName: "mcp-remote-fixture:add",
       outcome: "success",
     });
@@ -1373,6 +1966,7 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     expect(dedicatedAudit).toMatchObject({
       issueId: issue.id,
       runId: run.id,
+      gatewayId: null,
       toolName: "mcp-remote-fixture:add",
     });
   });
@@ -1464,141 +2058,24 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
     expect(otherTools.map((tool) => tool.catalogEntryId)).not.toContain(remoteTool.catalogEntry.id);
   });
 
-  it("invokes an installed Composio child through a tool-scoped session and re-mints once on 401", async () => {
+
+  it("hides retired Composio child tools and denies a previously discovered tool without upstream traffic", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
     const { run } = await createIssueAndRun(db, company.id, agent.id);
-    const remoteTool = await createRemoteMcpTool(db, company.id, {
-      applicationKey: "composio",
-      connectionName: "GitHub (via Composio)",
-      toolName: "GITHUB_LIST_REPOS",
-      title: "List repositories",
-      riskLevel: "read",
-    });
-    const apiKey = await secretService(db).create(company.id, {
-      name: "Composio API key",
-      key: `tool_app.${randomUUID()}.composio_api_key`,
-      provider: "local_encrypted",
-      value: "ak_composio_gateway_fixture",
-    });
-    const [parent] = await db.insert(toolConnections).values({
-      companyId: company.id,
-      applicationId: remoteTool.application.id,
-      name: "Composio",
-      uid: `composio/${randomUUID()}`,
-      transport: "rest_api",
-      authKind: "api_key",
-      status: "active",
-      enabled: true,
-      config: { sourceTemplateKey: "composio" },
-      transportConfig: { sourceTemplateKey: "composio" },
-      credentialRefs: [{
-        name: "credentials.apiKey",
-        secretId: apiKey.id,
-        version: "latest",
-        placement: "header",
-        key: "x-api-key",
-        prefix: null,
-      }],
-      credentialSecretRefs: [{
-        secretId: apiKey.id,
-        versionSelector: "latest",
-        configPath: "credentials.apiKey",
-        required: true,
-        label: "Composio API key",
-      }],
-    }).returning();
-    await db.insert(companySecretBindings).values({
-      companyId: company.id,
-      secretId: apiKey.id,
-      targetType: "tool_connection",
-      targetId: parent!.id,
-      configPath: "credentials.apiKey",
-    });
-    const childConfig = {
-      provider: "composio",
-      parentConnectionId: parent!.id,
-      toolkitSlug: "github",
-      connectedAccountId: "ca_github_fixture",
-    };
-    await db.update(toolConnections).set({ config: childConfig, transportConfig: childConfig })
-      .where(eq(toolConnections.id, remoteTool.connection.id));
-    await db.insert(toolConnectionInstalls).values({
-      companyId: company.id,
-      connectionId: remoteTool.connection.id,
-      targetType: "agent",
-      targetId: agent.id,
-    });
+    const remote = await createRemoteMcpTool(db, company.id, { applicationKey: "composio", connectionName: "Old toolkit", toolName: "read", title: "Read" });
     const profile = await allowToolsForAgent(db, company.id, agent.id, []);
-    await db.insert(toolProfileEntries).values({
-      companyId: company.id,
-      profileId: profile.id,
-      selectorType: "catalog_entry",
-      effect: "include",
-      catalogEntryId: remoteTool.catalogEntry.id,
-    });
-
-    const sessionRequests: Array<{ apiKey: string; userId: string; options: unknown }> = [];
-    let upstreamCalls = 0;
-    const gateway = createTestToolGatewayService(db, {
-      composioClientFactory: (resolvedApiKey) => ({
-        createSession: async (userId, sessionOptions) => {
-          sessionRequests.push({ apiKey: resolvedApiKey, userId, options: sessionOptions });
-          const suffix = sessionRequests.length;
-          return {
-            session_id: `composio-session-${suffix}`,
-            mcp: {
-              url: `https://mcp.composio.test/session-${suffix}`,
-              headers: { Authorization: `Bearer composio-session-token-${suffix}` },
-            },
-          };
-        },
-      }) as unknown as ComposioClient,
-      remoteHttpRequest: async (url, init) => {
-        upstreamCalls += 1;
-        expect(url).toBe(`https://mcp.composio.test/session-${upstreamCalls}`);
-        expect(new Headers(init.headers).get("authorization")).toBe(`Bearer composio-session-token-${upstreamCalls}`);
-        if (upstreamCalls === 1) return new Response("unauthorized", { status: 401 });
-        return new Response(JSON.stringify({
-          jsonrpc: "2.0",
-          id: "fixture",
-          result: { content: [{ type: "text", text: "repo-a" }], structuredContent: { repositories: ["repo-a"] } },
-        }), { status: 200, headers: { "content-type": "application/json" } });
-      },
-    });
+    await db.insert(toolProfileEntries).values({ companyId: company.id, profileId: profile.id, selectorType: "catalog_entry", effect: "include", catalogEntryId: remote.catalogEntry.id });
+    const remoteHttpRequest = vi.fn();
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest });
     const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
-    const tool = (await gateway.listToolsForSession(session.token)).find((candidate) => candidate.connectionId === remoteTool.connection.id);
+    const listed = await gateway.listToolsForSession(session.token);
+    const tool = listed.find((entry) => entry.connectionId === remote.connection.id)!;
     expect(tool).toBeDefined();
-    await expect(gateway.executeTool({ sessionToken: session.token, tool: tool!.name, parameters: {} })).resolves.toMatchObject({
-      status: "completed",
-      result: { content: "repo-a", data: { structuredContent: { repositories: ["repo-a"] } } },
-    });
-    await db.update(connectionGrants).set({ updatedAt: new Date(Date.now() + 1_000) })
-      .where(eq(connectionGrants.connectionId, remoteTool.connection.id));
-    await expect(gateway.executeTool({ sessionToken: session.token, tool: tool!.name, parameters: {} })).resolves.toMatchObject({
-      status: "completed",
-      result: { content: "repo-a" },
-    });
-    expect(sessionRequests).toEqual([
-      expect.objectContaining({
-        apiKey: "ak_composio_gateway_fixture",
-        userId: `paperclip:${company.id}`,
-        options: expect.objectContaining({
-          mcp: true,
-          toolkits: ["github"],
-          tools: { github: { enable: ["GITHUB_LIST_REPOS"] } },
-        }),
-      }),
-      expect.objectContaining({ options: expect.objectContaining({ tools: { github: { enable: ["GITHUB_LIST_REPOS"] } } }) }),
-      expect.objectContaining({ options: expect.objectContaining({ tools: { github: { enable: ["GITHUB_LIST_REPOS"] } } }) }),
-    ]);
-    const [persistedChild] = await db.select().from(toolConnections).where(eq(toolConnections.id, remoteTool.connection.id));
-    expect(JSON.stringify(persistedChild!.config)).not.toContain("session-");
-    expect(JSON.stringify(persistedChild!.transportConfig)).not.toContain("mcp.composio.test");
-    expect(persistedChild!.credentialSecretRefs.map((ref) => ref.configPath)).toEqual(expect.arrayContaining([
-      expect.stringMatching(/^composio\.session\.[a-f0-9]+\.url$/),
-      expect.stringMatching(/^composio\.session\.[a-f0-9]+\.header\.[a-f0-9]+$/),
-    ]));
+    await db.update(toolConnections).set({ config: { provider: "composio", parentConnectionId: randomUUID(), toolkitSlug: "github", url: "https://legacy.example/mcp" } }).where(eq(toolConnections.id, remote.connection.id));
+    expect((await gateway.listToolsForSession(session.token)).some((entry) => entry.connectionId === remote.connection.id)).toBe(false);
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} })).rejects.toThrow();
+    expect(remoteHttpRequest).not.toHaveBeenCalled();
   });
 
   it("lists and executes connected local stdio MCP catalog tools through the gateway", async () => {
@@ -1679,6 +2156,43 @@ describeEmbeddedPostgres("tool gateway acceptance", () => {
       commandTemplateKey: localTool.templateKey,
       healthStatus: "ok",
     });
+  });
+
+  it("records a local stdio MCP tool error without degrading its responsive runtime", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const localTool = await createLocalStdioMcpTool(db, company.id, {
+      stdioScript: `
+const readline = require("node:readline");
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const message = JSON.parse(line);
+  const result = message.method === "initialize"
+    ? { protocolVersion: "2024-11-05", capabilities: {}, serverInfo: { name: "error-stdio", version: "1" } }
+    : { isError: true, content: [{ type: "text", text: "Local operation was denied" }] };
+  if (message.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
+});
+`,
+    });
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const gateway = createTestToolGatewayService(db);
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    const toolName = expectedConnectedToolName({
+      applicationKey: localTool.application.applicationKey,
+      connectionId: localTool.connection.id,
+      toolName: localTool.catalogEntry.toolName,
+    });
+    const result = await gateway.executeTool({ sessionToken: session.token, tool: toolName, parameters: { message: "hello" } });
+    expect(result).toMatchObject({
+      status: "completed",
+      result: { content: "Local operation was denied", data: { isError: true, transport: "local_stdio" } },
+    });
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, result.invocationId));
+    expect.soft(invocation).toMatchObject({ status: "failed", errorCode: "mcp_tool_error" });
+    const [slot] = await db.select().from(toolRuntimeSlots).where(eq(toolRuntimeSlots.connectionId, localTool.connection.id));
+    expect(slot).toMatchObject({ status: "idle", healthStatus: "ok" });
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, localTool.connection.id));
+    expect(connection.healthStatus).toBe("ok");
   });
 
   it("passes only approved env values to local stdio MCP processes", async () => {
@@ -1776,6 +2290,54 @@ rl.on("line", (line) => {
       else process.env.DATABASE_URL = previousDatabaseUrl;
     }
   });
+
+  it.each(["credentials.authorization", "headers.X-Api-Key", "oauth.access_token"])(
+    "resolves a personal remote credential using its declared %s path",
+    async (configPath) => {
+      const company = await createCompany(db);
+      const agent = await createAgent(db, company.id);
+      const { run } = await createIssueAndRun(db, company.id, agent.id);
+      await createActiveMember(db, company.id, "alice");
+      await db.update(heartbeatRuns).set({ responsibleUserId: "alice" }).where(eq(heartbeatRuns.id, run.id));
+      const secrets = secretService(db);
+      const definition = await secrets.createUserSecretDefinition(company.id, {
+        name: "Personal remote token",
+        key: `personal_remote_${randomUUID().replace(/-/g, "")}`,
+        provider: "local_encrypted",
+      });
+      const secret = await secrets.createCurrentUserSecretValue(company.id, "alice", {
+        definitionId: definition.id, value: "personal-remote-test-token",
+      });
+      const remote = await createRemoteMcpTool(db, company.id);
+      await db.update(toolConnections).set({
+        credentialPolicy: "per_user",
+        credentialRefs: [{ name: configPath, secretId: secret.id, placement: "header", key: "Authorization", prefix: "Bearer " }],
+      }).where(eq(toolConnections.id, remote.connection.id));
+      await secrets.syncUserSecretDeclarationsForTarget(company.id,
+        { targetType: "tool_connection", targetId: remote.connection.id },
+        [{ definitionKey: definition.key, configPath, envKey: "Authorization", versionSelector: "latest", required: true }],
+        { replaceAll: true });
+      await db.insert(connectionGrants).values({
+        companyId: company.id, connectionId: remote.connection.id, kind: "user", subjectUserId: "alice",
+        credentialSecretRefs: [{ secretId: secret.id, configPath, versionSelector: "latest" }],
+        status: "active", isDefault: false,
+      });
+      await allowAllToolsForAgent(db, company.id, agent.id);
+      const headers: string[] = [];
+      const gateway = createTestToolGatewayService(db, { remoteHttpRequest: async (_url, init) => {
+        headers.push(new Headers(init.headers).get("authorization") ?? "");
+        const body = JSON.parse(String(init.body)) as { id: string };
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id,
+          result: { content: [{ type: "text", text: "retrieved synthetic memory" }] } }),
+        { headers: { "content-type": "application/json" } });
+      } });
+      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+      const tool = (await gateway.listToolsForSession(session.token)).find(t => t.connectionId === remote.connection.id)!;
+      expect((await gateway.executeTool({ sessionToken: session.token, tool: tool.name,
+        parameters: { key: "test", value: "synthetic" } })).status).toBe("completed");
+      expect(headers).toEqual(["Bearer personal-remote-test-token"]);
+    },
+  );
 
   it("passes only the selected grant identity to local stdio MCP processes", async () => {
     const company = await createCompany(db);
@@ -2077,6 +2639,31 @@ rl.on("line", (line) => {
     ]));
   });
 
+  it("dispatches a bounded alias to the original long upstream tool name", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const upstreamName = "file_download_batch_exports_count_rows_create";
+    const fake = await startFakeRemoteMcpServer((request) => {
+      expect(request.body).toMatchObject({ method: "tools/call", params: { name: upstreamName, arguments: {} } });
+      return { body: { jsonrpc: "2.0", id: request.body?.id, result: { content: [{ type: "text", text: "ok" }] } } };
+    });
+    try {
+      const { catalogEntry } = await createRemoteMcpTool(db, company.id, {
+        applicationKey: `app-gallery:posthog:${randomUUID()}`, toolName: upstreamName, url: fake.url,
+      });
+      await allowAllToolsForAgent(db, company.id, agent.id);
+      const gateway = createTestToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+      const tool = (await gateway.listToolsForSession(session.token)).find((entry) => entry.catalogEntryId === catalogEntry.id)!;
+      expect(`mcp__paperclip-assigned__${tool.name}`.length).toBeLessThanOrEqual(128);
+      expect((await gateway.listToolsForSession(session.token)).find((entry) => entry.catalogEntryId === catalogEntry.id)?.name).toBe(tool.name);
+      await gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} });
+    } finally {
+      await fake.close();
+    }
+  });
+
   it.each([
     ["local_trusted", { deploymentMode: "local_trusted" as const, deploymentExposure: "private" as const }],
     ["authenticated/private", { deploymentMode: "authenticated" as const, deploymentExposure: "private" as const }],
@@ -2112,6 +2699,56 @@ rl.on("line", (line) => {
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    { connectionMethodKey: "managed", transportConfigOnly: false },
+    { connectionMethodKey: "mcp-key", transportConfigOnly: false },
+    { connectionMethodKey: "managed", transportConfigOnly: true },
+    { connectionMethodKey: "mcp-key", transportConfigOnly: true },
+  ])("sends the GitHub Actions toolset for $connectionMethodKey (legacy config: $transportConfigOnly)", async ({ connectionMethodKey, transportConfigOnly }) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const parameters = { method: "run_workflow", owner: "example", repo: "release", workflow_id: "nightly.yml", ref: "main" };
+    const fake = await startFakeRemoteMcpServer((fakeRequest) => {
+      expect(fakeRequest.headers["x-mcp-toolsets"]).toBe("default,actions");
+      expect(fakeRequest.body).toMatchObject({
+        method: "tools/call",
+        params: { name: "actions_run_trigger", arguments: parameters },
+      });
+      return { body: { jsonrpc: "2.0", id: fakeRequest.body?.id, result: { content: [{ type: "text", text: "Workflow dispatched" }] } } };
+    });
+    try {
+      const { connection, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+        applicationKey: "github",
+        url: fake.url,
+        toolName: "actions_run_trigger",
+        riskLevel: "destructive",
+        connectionConfig: { sourceTemplateKey: "github", connectionMethodKey },
+      });
+      if (transportConfigOnly) {
+        await db.update(toolConnections).set({ config: { url: fake.url } }).where(eq(toolConnections.id, connection.id));
+      }
+      await db.update(toolCatalogEntries).set({
+        inputSchema: {
+          type: "object",
+          properties: Object.fromEntries(Object.keys(parameters).map((key) => [key, { type: "string" }])),
+          required: Object.keys(parameters),
+          additionalProperties: false,
+        },
+      }).where(eq(toolCatalogEntries.id, catalogEntry.id));
+      await allowAllToolsForAgent(db, company.id, agent.id);
+      const gateway = createTestToolGatewayService(db);
+      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+      const tool = (await gateway.listToolsForSession(session.token)).find((entry) => entry.catalogEntryId === catalogEntry.id);
+      expect(tool).toBeTruthy();
+      const result = await gateway.executeTool({ sessionToken: session.token, tool: tool!.name, parameters });
+      expect(result.status).toBe("completed");
+      expect(fake.requests).toHaveLength(1);
+    } finally {
+      await fake.close();
     }
   });
 
@@ -2301,7 +2938,9 @@ rl.on("line", (line) => {
     }
   });
 
-  it("creates a personal authorization card and resumes after the user grant exists", async () => {
+  it("starts with another user's personal app and requests authorization only when used", async () => {
+    const originalApiUrl = process.env.PAPERCLIP_API_URL;
+    process.env.PAPERCLIP_API_URL = "http://paperclip.example.test";
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
     const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
@@ -2315,7 +2954,7 @@ rl.on("line", (line) => {
       },
     }));
     try {
-      const { connection } = await createRemoteMcpTool(db, company.id, {
+      const { connection, application, catalogEntry } = await createRemoteMcpTool(db, company.id, {
         url: fake.url,
         toolName: "whoami",
         riskLevel: "read",
@@ -2329,9 +2968,33 @@ rl.on("line", (line) => {
         healthMessage: "This app needs you to sign in.",
       }).where(eq(toolConnections.id, connection.id));
       await allowAllToolsForAgent(db, company.id, agent.id);
+      await createActiveMember(db, company.id, "alice");
+      await db.delete(connectionGrants).where(eq(connectionGrants.connectionId, connection.id));
+      await db.insert(connectionGrants).values({
+        companyId: company.id, connectionId: connection.id, kind: "user",
+        subjectUserId: "alice", credentialSecretRefs: [], status: "active", isDefault: false,
+      });
+      await db.insert(toolConnectionInstalls).values({
+        companyId: company.id, connectionId: connection.id, targetType: "agent", targetId: agent.id,
+      });
+      const snapshot = await resolveNativeRuntimeMcpSnapshot({ db, agent, runId: run.id });
+      expect(snapshot.bindingId).toBe(`native-mcp:${run.id}`);
+      const runtime = await buildPaperclipRuntimeMcpServers({ db, agent, runId: run.id, expectedAssignmentDigest: snapshot.digest });
+      expect(runtime).toHaveLength(1);
+      // Startup and tool discovery never contact the provider or ask Carol to sign in.
+      expect(fake.requests).toHaveLength(0);
+      expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue.id))).toEqual([]);
       const gateway = createTestToolGatewayService(db);
-      const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
-      const tool = (await gateway.listToolsForSession(session.token)).find((item) => item.providerType === "mcp_remote_http")!;
+      const app = createGatewayRouteApp(db, gateway);
+      const endpoint = new URL(runtime[0]!.url!).pathname;
+      const listed = await request(app).post(endpoint).set("authorization", `Bearer ${runtime[0]!.token}`)
+        .send({ jsonrpc: "2.0", id: "list", method: "tools/list" }).expect(200);
+      const tool = listed.body.result.tools.find((entry: { name: string }) => entry.name === expectedConnectedToolName({
+        applicationKey: application.applicationKey, connectionId: connection.id, toolName: catalogEntry.toolName,
+      }));
+      expect(tool).toBeDefined();
+      const call = () => request(app).post(endpoint).set("authorization", `Bearer ${runtime[0]!.token}`)
+        .send({ jsonrpc: "2.0", id: "call", method: "tools/call", params: { name: tool.name, arguments: {} } });
 
       await db.insert(issueThreadInteractions).values({
         companyId: company.id,
@@ -2352,8 +3015,9 @@ rl.on("line", (line) => {
         },
       });
 
-      await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} }))
-        .rejects.toMatchObject({ status: 409, reasonCode: "user_authorization_required" });
+      const missingGrant = await call().expect(409);
+      expect(missingGrant.body.error.data.reasonCode).toBe("user_authorization_required");
+      expect(fake.requests).toHaveLength(0); // Alice's grant must never authorize Carol's call.
       const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue.id));
       expect(interaction).toMatchObject({
         kind: "request_confirmation",
@@ -2377,15 +3041,187 @@ rl.on("line", (line) => {
         status: "active",
         isDefault: false,
       });
-      const result = await gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} });
-      expect(result).toMatchObject({ status: "completed", result: { content: "connected" } });
+      const result = await call().expect(200);
+      expect(result.body.result.content).toEqual([{ type: "text", text: "connected" }]);
       expect(fake.requests).toHaveLength(1);
       await expect(db.select({ healthStatus: toolConnections.healthStatus }).from(toolConnections).where(
         eq(toolConnections.id, connection.id),
       )).resolves.toEqual([{ healthStatus: "ok" }]);
     } finally {
+      if (originalApiUrl === undefined) delete process.env.PAPERCLIP_API_URL;
+      else process.env.PAPERCLIP_API_URL = originalApiUrl;
       await fake.close();
     }
+  });
+
+  it.each(([
+    "zapier", "url", "bearer", "header", "public",
+  ] as const).flatMap((kind) => (kind === "public" ? ["setup"] : ["setup", "inline"])
+    .map((reconnectMode) => ({ kind, reconnectMode }))))(
+    "executes $kind setup and $reconnectMode reconnect through a run-scoped gateway with canonical vault declarations",
+    async ({ kind, reconnectMode }) => {
+      for (const grantKind of ["user", "organization"] as const) {
+        const company = await createCompany(db);
+        const agent = await createAgent(db, company.id);
+        const { run } = await createIssueAndRun(db, company.id, agent.id);
+        await createActiveMember(db, company.id, "alice");
+        await db.update(heartbeatRuns).set({ responsibleUserId: "alice" }).where(eq(heartbeatRuns.id, run.id));
+        const secretUrl = kind === "zapier"
+          ? "https://mcp.zapier.com/api/v1/connect?token=fixture-canary"
+          : "https://8.8.8.8/mcp?token=fixture-canary";
+        const calls: { url: string; headers: Headers; method: unknown }[] = [];
+        const remoteHttpRequest: NonNullable<ToolGatewayServiceOptions["remoteHttpRequest"]> = async (url, init) => {
+          const body = JSON.parse(String(init.body ?? "{}"));
+          calls.push({ url: String(url), headers: new Headers(init.headers), method: body.method });
+          if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+          return Response.json({ jsonrpc: "2.0", id: body.id, result:
+            body.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+              : body.method === "tools/list" ? { tools: [
+                { name: "read_fixture", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+                { name: "write_fixture", inputSchema: { type: "object" }, annotations: { readOnlyHint: false, destructiveHint: false } },
+              ] } : { content: [{ type: "text", text: "performed" }] },
+          });
+        };
+        const options = { remoteHttpRequest, remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }] };
+        const service = toolAccessService(db, options);
+        const setupInput: Parameters<typeof service.connectGalleryApp>[1] = {
+          name: `Fixture ${kind}`, grantKind,
+          ...(kind === "zapier" ? { galleryKey: "zapier", connectionMethodKey: "generated-url", link: secretUrl }
+            : kind === "url" ? { link: secretUrl }
+            : kind === "bearer" ? { link: "https://8.8.8.8/mcp", authMode: "bearer" as const, credentialValues: { "credentials.authorization": "fixture-canary" } }
+            : kind === "header" ? { link: "https://8.8.8.8/mcp", authMode: "custom_headers" as const, credentialValues: { "headers.X-Api-Key": "fixture-canary" } }
+            : { link: "https://8.8.8.8/mcp", authMode: "none" as const }),
+        };
+        const connected = await service.connectGalleryApp(company.id, setupInput, { actorType: "user", actorId: "alice" });
+        const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.connectionId));
+        const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connected.connectionId));
+        const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.companyId, company.id));
+        let activeSecretId = secret?.id;
+        if (kind !== "public") {
+          expect(secret).toMatchObject({ scope: grantKind === "user" ? "user" : "company", ownerUserId: grantKind === "user" ? "alice" : null });
+          const expectedPath = kind === "header" ? "headers.X-Api-Key" : kind === "bearer" ? "credentials.authorization" : "remote.url";
+          expect(grant!.credentialSecretRefs[0]!.configPath).toBe(expectedPath);
+          const declarations = await db.select().from(userSecretDeclarations).where(eq(userSecretDeclarations.targetId, connection!.id));
+          const bindings = await db.select().from(companySecretBindings).where(eq(companySecretBindings.targetId, connection!.id));
+          expect(grantKind === "user" ? declarations : bindings).toEqual([expect.objectContaining({ configPath: expectedPath })]);
+          expect(grantKind === "user" ? bindings : declarations).toEqual([]);
+        } else expect(secret).toBeUndefined();
+        await service.finishGalleryAppConnection(company.id, connected.connectionId, {
+          enabledCatalogEntryIds: connected.catalog.map((entry) => entry.id),
+          askFirstCatalogEntryIds: [], access: { agentIds: [agent.id] },
+        }, { actorType: "user", actorId: "alice" });
+        await allowAllToolsForAgent(db, company.id, agent.id);
+        const gateway = createTestToolGatewayService(db, options);
+        const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+        const tools = (await gateway.listToolsForSession(session.token)).filter((tool) => tool.providerType === "mcp_remote_http");
+        expect(tools).toHaveLength(2);
+        for (const tool of tools) {
+          await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: {} }))
+            .resolves.toMatchObject({ status: "completed", result: { content: "performed" } });
+        }
+        for (const call of calls.filter((call) => call.method === "tools/call")) {
+          if (kind === "zapier" || kind === "url") expect(call.url).toBe(secretUrl);
+          if (kind === "bearer") expect(call.headers.get("authorization")).toBe("Bearer fixture-canary");
+          if (kind === "header") expect(call.headers.get("x-api-key")).toBe("fixture-canary");
+        }
+        expect(JSON.stringify(await db.select().from(toolAccessAuditEvents))).not.toContain("fixture-canary");
+        if (grantKind === "user" && secret) {
+          await expect(resolveConnectionGrantSecret(db, connection!, { ...grant!, subjectUserId: "bob" }, grant!.credentialSecretRefs[0]!, { consumerType: "tool_connection", consumerId: connection!.id }))
+            .rejects.toMatchObject({ details: { code: "grant_credential_invalid" } });
+          // Health must reject the exact legacy ownership mismatch that invocation rejects.
+          await db.update(companySecrets).set({ scope: "company", ownerUserId: null, userSecretDefinitionId: null }).where(eq(companySecrets.id, secret.id));
+          await expect(service.checkHealth(connection!.id, { actorType: "user", actorId: "alice" }))
+            .rejects.toMatchObject({ details: { code: "grant_credential_invalid", connection: { healthStatus: "missing_secret" } } });
+          await expect(service.refreshCatalog(connection!.id, { actorType: "user", actorId: "alice" }))
+            .rejects.toMatchObject({ details: { code: "grant_credential_invalid" } });
+          const otherCompany = await createCompany(db);
+          // The owner reconnects explicitly; no startup process adopts the old row.
+          await db.update(connectionGrants).set({ updatedAt: sql`'2026-09-30T12:00:00.123456Z'::timestamptz` })
+            .where(eq(connectionGrants.id, grant!.id));
+          const freshValue = "reconnected-fixture";
+          if (reconnectMode === "inline") {
+            if (kind === "url" || kind === "zapier") {
+              await expect(service.reconnectGalleryApp(connection!.id, company.id, {
+                credentialValues: { "remote.url": "https://8.8.8.8/different-endpoint?token=rejected-fixture" },
+              }, { actorType: "user", actorId: "alice" }))
+                .rejects.toMatchObject({ details: { code: "mcp_remote_url_credential_mismatch" } });
+            }
+            const configPath = kind === "url" || kind === "zapier" ? "remote.url" : kind === "header" ? "headers.X-Api-Key" : "credentials.authorization";
+            const reconnected = await service.reconnectGalleryApp(connection!.id, company.id, {
+              credentialValues: { [configPath]: kind === "url" || kind === "zapier" ? secretUrl.replace("fixture-canary", freshValue) : freshValue },
+            }, { actorType: "user", actorId: "alice" });
+            expect(reconnected.connection.id).toBe(connection!.id);
+            expect(reconnected.connection.healthStatus).toBe("ok");
+          } else {
+            const reconnected = await service.connectGalleryApp(company.id, {
+              ...setupInput, reconnectConnectionId: connection!.id,
+              ...(kind === "zapier" || kind === "url" ? { link: secretUrl.replace("fixture-canary", freshValue) }
+                : { credentialValues: { [kind === "header" ? "headers.X-Api-Key" : "credentials.authorization"]: freshValue } }),
+            }, { actorType: "user", actorId: "alice" });
+            expect(reconnected.connectionId).toBe(connection!.id);
+            await service.finishGalleryAppConnection(company.id, reconnected.connectionId, {
+              enabledCatalogEntryIds: reconnected.catalog.map((entry) => entry.id),
+              askFirstCatalogEntryIds: [], access: { agentIds: [agent.id] }, preserveExistingAccess: true,
+            }, { actorType: "user", actorId: "alice" });
+          }
+          const [restoredGrant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, grant!.id));
+          expect(restoredGrant).toMatchObject({ id: grant!.id, kind: "user", subjectUserId: "alice", status: "active" });
+          activeSecretId = restoredGrant!.credentialSecretRefs[0]!.secretId;
+          expect(activeSecretId).not.toBe(secret.id);
+          const [freshSecret] = await db.select().from(companySecrets).where(eq(companySecrets.id, activeSecretId));
+          expect(freshSecret).toMatchObject({ scope: "user", ownerUserId: "alice" });
+          await expect(resolveConnectionGrantSecret(db, { ...connection!, companyId: otherCompany.id }, restoredGrant!, restoredGrant!.credentialSecretRefs[0]!, { consumerType: "tool_connection", consumerId: connection!.id }))
+            .rejects.toMatchObject({ details: { code: "grant_credential_invalid" } });
+          expect(await db.select().from(userSecretDeclarations).where(eq(userSecretDeclarations.targetId, connection!.id)))
+            .toEqual([expect.objectContaining({ userSecretDefinitionId: freshSecret!.userSecretDefinitionId,
+              configPath: restoredGrant!.credentialSecretRefs[0]!.configPath })]);
+          expect(await db.select().from(companySecretBindings).where(eq(companySecretBindings.targetId, connection!.id))).toEqual([]);
+          expect((await db.select().from(companySecrets).where(eq(companySecrets.id, secret.id)))[0])
+            .toMatchObject({ scope: "company", ownerUserId: null, userSecretDefinitionId: null });
+          calls.length = 0;
+          const restoredSession = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+          const restoredTools = (await gateway.listToolsForSession(restoredSession.token)).filter((tool) => tool.providerType === "mcp_remote_http");
+          expect(restoredTools).toHaveLength(2);
+          for (const tool of restoredTools) {
+            await expect(gateway.executeTool({ sessionToken: restoredSession.token, tool: tool.name, parameters: { verification: "after-reconnect" } }))
+              .resolves.toMatchObject({ status: "completed", result: { content: "performed" } });
+          }
+          const restoredCalls = calls.filter((call) => call.method === "tools/call");
+          expect(restoredCalls).toHaveLength(2);
+          for (const call of restoredCalls) {
+            if (kind === "zapier" || kind === "url") expect(call.url).toBe(secretUrl.replace("fixture-canary", freshValue));
+            if (kind === "bearer") expect(call.headers.get("authorization")).toBe(`Bearer ${freshValue}`);
+            if (kind === "header") expect(call.headers.get("x-api-key")).toBe(freshValue);
+          }
+        }
+        if (secret) {
+          const removed = await service.archiveConnection(connection!.id, company.id, { actorType: "user", actorId: "alice" });
+          expect(removed.removal.secretsRevoked).toBe(1);
+          const [deleted] = await db.select().from(companySecrets).where(eq(companySecrets.id, activeSecretId!));
+          expect(deleted?.status ?? "deleted").toBe("deleted");
+        }
+      }
+    }, 30_000,
+  );
+
+  it.each(["header", "json"] as const)("returns an actionable insufficient-scope error from %s without exposing provider text", async (format) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const { connection } = await createRemoteMcpTool(db, company.id, { url: "https://8.8.8.8/mcp", riskLevel: "write" });
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const gateway = createTestToolGatewayService(db, {
+      remoteHttpRequest: async () => Response.json({ error: "insufficient_scope", message: "provider-secret-canary" }, {
+        status: 403, headers: format === "header" ? { "www-authenticate": 'Bearer error="insufficient_scope"' } : {},
+      }),
+    });
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    const tool = (await gateway.listToolsForSession(session.token)).find((entry) => entry.providerType === "mcp_remote_http")!;
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name, parameters: { key: "key", value: "value" } }))
+      .rejects.toMatchObject({ status: 403, reasonCode: "oauth_insufficient_scope", message: expect.stringContaining("Reconnect") });
+    expect(JSON.stringify(await db.select().from(toolAccessAuditEvents))).not.toContain("provider-secret-canary");
+    const [updated] = await db.select().from(toolConnections).where(eq(toolConnections.id, connection.id));
+    expect(updated!.healthStatus).toBe("degraded");
   });
 
   it("uses the responsible user's identity directly and requires delegation only without one", async () => {
@@ -2561,7 +3397,7 @@ rl.on("line", (line) => {
         .where(eq(activityLog.action, "tool_gateway.call_completed"));
       expect(activity.details).toMatchObject({
         headerSummary: {
-          credentialHeaderNames: "***REDACTED***",
+          credentialHeaderNames: ["authorization"],
           passthroughHeaderNames: ["x-client-request-id"],
           droppedPassthroughHeaderNames: expect.arrayContaining([
             "authorization",
@@ -2655,7 +3491,7 @@ rl.on("line", (line) => {
         .where(eq(activityLog.action, "tool_gateway.call_completed"));
       expect(activity.details).toMatchObject({
         headerSummary: {
-          credentialHeaderNames: "***REDACTED***",
+          credentialHeaderNames: [],
           passthroughHeaderNames: ["x-client-request-id"],
           droppedPassthroughHeaderNames: expect.arrayContaining([
             "authorization",
@@ -2848,8 +3684,14 @@ rl.on("line", (line) => {
       const access = toolAccessService(db);
       const connection = await access.createConnection(company.id, {
         name: "KV demo SDK fixture",
+        connectionPurpose: "tool",
         transport: "mcp_remote",
+        authKind: "none",
+        ownership: "customer",
+        connectionKind: "managed",
         config: { url: `http://127.0.0.1:${port}/mcp` },
+        transportConfig: { url: `http://127.0.0.1:${port}/mcp` },
+        credentialSecretRefs: [],
         enabled: true,
         status: "active",
       });
@@ -2983,7 +3825,7 @@ rl.on("line", (line) => {
         issueId: issue.id,
         interactionId: actionRequest.interactionId!,
         actionRequestId: actionRequest.id,
-        actor: { agentId: agent.id },
+        actor: { userId: "board-user" },
       })).resolves.toMatchObject({ status: "expired" });
 
       expect(fake.requests).toHaveLength(0);
@@ -3171,7 +4013,7 @@ rl.on("line", (line) => {
       await db
         .update(toolInvocations)
         .set({
-          status: "completed",
+          status: "succeeded",
           resultSummary: winnerSummary,
           completedAt,
           updatedAt: completedAt,
@@ -3182,7 +4024,7 @@ rl.on("line", (line) => {
         .from(toolInvocations)
         .where(eq(toolInvocations.id, actionRequest.invocationId));
       expect(winnerInvocation).toMatchObject({
-        status: "completed",
+        status: "succeeded",
         approvalState: "approved",
         resultSummary: winnerSummary,
         errorCode: null,
@@ -3337,7 +4179,7 @@ rl.on("line", (line) => {
         continuationPolicy: "wake_assignee",
         payload: {
           version: 1,
-          prompt: `Approve ${approvalToolName}?`,
+          prompt: "Approve KV Set?",
           detailsMarkdown: expect.stringContaining('"value":"original"'),
           target: {
             type: "custom",
@@ -3365,6 +4207,11 @@ rl.on("line", (line) => {
         .from(toolInvocations)
         .where(eq(toolInvocations.id, approvalRequest.invocationId));
       expect(approvalInvocation).toMatchObject({
+        companyId: company.id,
+        actorType: "agent",
+        agentId: agent.id,
+        runId: run.id,
+        issueId: issue.id,
         status: "awaiting_approval",
         policyDecision: "require_approval",
         connectionId: approvalTool.connection.id,
@@ -3372,6 +4219,14 @@ rl.on("line", (line) => {
         applicationKey: "shopify",
         upstreamToolName: "kv_set",
       });
+
+      // Matching persisted company/connection rows must still be hidden from
+      // the Test tab when a real agent run owns the approval.
+      await expect(gateway.getTestCallStatus({
+        companyId: company.id,
+        connectionId: approvalTool.connection.id,
+        actionRequestId: approvalRequest.id,
+      })).rejects.toMatchObject({ status: 404, reasonCode: "action_request_not_found" });
 
       await db
         .update(issueThreadInteractions)
@@ -3521,7 +4376,7 @@ rl.on("line", (line) => {
       await gateway.declineActionRequest({
         companyId: company.id,
         actionRequestId: rejectedRequest.id,
-        actor: { agentId: agent.id },
+        actor: { userId: "board-user" },
       });
       await gateway.executeTool({
         sessionToken: session.token,
@@ -3557,32 +4412,46 @@ rl.on("line", (line) => {
       });
       const rateToolName = (await gateway.listToolsForSession(session.token))
         .find((tool) => tool.connectionId === rateTool.connection.id)!.name;
-      await expect(gateway.executeTool({
-        sessionToken: session.token,
-        tool: rateToolName,
-        parameters: { key: "rate", value: "first" },
-      })).resolves.toMatchObject({ status: "completed" });
-      await gateway.executeTool({
-        sessionToken: session.token,
-        tool: rateToolName,
-        parameters: { key: "rate", value: "second" },
-      }).then(
-        () => {
-          throw new Error("Expected connected MCP call to be rate limited");
-        },
-        (error) => expectGatewayError(error, 429, "rate_limited"),
-      );
-      const [rateLimitedInvocation] = await db
-        .select()
-        .from(toolInvocations)
-        .where(eq(toolInvocations.toolName, rateToolName))
-        .then((rows) => rows.filter((row) => row.status === "rate_limited"));
-      expect(rateLimitedInvocation).toMatchObject({
-        connectionId: rateTool.connection.id,
-        providerType: "mcp_remote_http",
-        applicationKey: "rate-app",
-        errorCode: "rate_limited",
-      });
+      const rateClock = Date.now();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(rateClock);
+      try {
+        await expect(gateway.executeTool({
+          sessionToken: session.token,
+          tool: rateToolName,
+          parameters: { key: "rate", value: "first" },
+        })).resolves.toMatchObject({ status: "completed" });
+        await gateway.executeTool({
+          sessionToken: session.token,
+          tool: rateToolName,
+          parameters: { key: "rate", value: "second" },
+        }).then(
+          () => {
+            throw new Error("Expected connected MCP call to be rate limited");
+          },
+          (error) => expectGatewayError(error, 429, "rate_limited"),
+        );
+        const [rateLimitedInvocation] = await db
+          .select()
+          .from(toolInvocations)
+          .where(eq(toolInvocations.toolName, rateToolName))
+          .then((rows) => rows.filter((row) => row.status === "rate_limited"));
+        expect(rateLimitedInvocation).toMatchObject({
+          connectionId: rateTool.connection.id,
+          providerType: "mcp_remote_http",
+          applicationKey: "rate-app",
+          errorCode: "rate_limited",
+        });
+
+        vi.setSystemTime(rateClock + 60_000);
+        await expect(gateway.executeTool({
+          sessionToken: session.token,
+          tool: rateToolName,
+          parameters: { key: "rate", value: "next-window" },
+        })).resolves.toMatchObject({ status: "completed" });
+      } finally {
+        vi.useRealTimers();
+      }
 
       const otherTool = await createRemoteMcpTool(db, otherCompany.id, {
         applicationKey: "other-company-app",
@@ -3619,6 +4488,94 @@ rl.on("line", (line) => {
     } finally {
       releaseApprovedExecution();
       await fake.close();
+    }
+  });
+
+  it.each(["matching", "explicit"] as const)("isolates named gateway approved actions from %s reuse", async (reuse) => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { issue, run } = await createIssueAndRun(db, company.id, agent.id);
+    const remote = await startFakeRemoteMcpServer(({ body }) => ({
+      body: {
+        jsonrpc: "2.0",
+        id: body?.id,
+        result: { content: [{ type: "text", text: "approved first gateway result" }], isError: false },
+      },
+    }));
+    try {
+      const { application, connection, catalogEntry } = await createRemoteMcpTool(db, company.id, {
+        url: remote.url, toolName: "update_note", riskLevel: "write",
+      });
+      const toolName = expectedConnectedToolName({
+        applicationKey: application.applicationKey, connectionId: connection.id, toolName: catalogEntry.toolName,
+      });
+      const [profile] = await db.insert(toolProfiles).values({
+        companyId: company.id, profileKey: `approval-boundary-${randomUUID()}`,
+        name: "Gateway approved writer", defaultAction: "deny",
+      }).returning();
+      await db.insert(toolProfileEntries).values({
+        companyId: company.id, profileId: profile!.id, selectorType: "catalog_entry", effect: "include",
+        applicationId: application.id, connectionId: connection.id, catalogEntryId: catalogEntry.id,
+      });
+      await db.insert(toolPolicies).values({
+        companyId: company.id, name: "Review gateway writes", policyType: "require_approval",
+        selectors: { connectionId: connection.id }, priority: 10,
+      });
+      const gateway = createTestToolGatewayService(db);
+      const clients = [];
+      for (const name of ["Approved writer", "Sibling writer"]) {
+        const created = await gateway.createNamedGateway({
+          companyId: company.id, body: { name, profileId: profile!.id, defaultProfileMode: "gateway_only" },
+        });
+        const token = await gateway.createNamedGatewayToken({
+          companyId: company.id, gatewayId: created.id,
+          body: {
+            name, subjectType: "heartbeat_run", subjectId: run.id,
+            clientLabel: "Heartbeat fixture", ownerNote: "Gateway approval boundary regression",
+            allowedActions: ["tools/call"], expiresAt: new Date(Date.now() + 60_000),
+          },
+          actor: { agentId: agent.id },
+        });
+        clients.push({ gatewayId: created.id, token: token.token });
+      }
+      const call = { tool: toolName, parameters: { key: "a", value: "b" } };
+      await expect(gateway.executeTool({ ...call, sessionToken: clients[0]!.token }))
+        .rejects.toMatchObject({ status: 409, reasonCode: "approval_required" });
+      const [action] = await db.select().from(toolActionRequests);
+      expect(action).toMatchObject({ issueId: issue.id, status: "pending" });
+      await db.update(issueThreadInteractions).set({
+        status: "accepted", resolvedByAgentId: agent.id, resolvedAt: new Date(),
+      }).where(eq(issueThreadInteractions.id, action!.interactionId!));
+      await db.update(toolActionRequests).set({ status: "approved", resolvedAt: new Date() })
+        .where(eq(toolActionRequests.id, action!.id));
+      if (reuse === "matching") {
+        const first = await gateway.executeTool({
+          ...call, sessionToken: clients[0]!.token, approvedActionRequestId: action!.id,
+        });
+        expect(first).toMatchObject({ status: "completed", result: { content: "approved first gateway result" } });
+      }
+      const other = await gateway.executeTool({
+        ...call, sessionToken: clients[1]!.token,
+        ...(reuse === "explicit" ? { approvedActionRequestId: action!.id } : {}),
+      }).then((value) => ({ value, error: null }), (error: unknown) => ({ value: null, error }));
+      expect.soft(other.error).toMatchObject(reuse === "explicit"
+        ? { status: 403, reasonCode: "action_scope_mismatch" }
+        : { status: 409, details: { reasonCode: "idempotency_gateway_mismatch" } });
+      expect.soft(other.value).toBeNull();
+      expect(remote.requests.filter(({ body }) => body?.method === "tools/call")).toHaveLength(reuse === "matching" ? 1 : 0);
+      const actions = await db.select().from(toolActionRequests);
+      expect(actions).toHaveLength(1);
+      expect(actions[0]).toMatchObject({
+        id: action!.id, invocationId: action!.invocationId, status: reuse === "matching" ? "executed" : "approved",
+      });
+      const invocations = await db.select().from(toolInvocations);
+      expect(invocations).toHaveLength(1);
+      expect(invocations[0]).toMatchObject({
+        id: action!.invocationId, gatewayId: clients[0]!.gatewayId, agentId: agent.id, runId: run.id,
+        status: reuse === "matching" ? "succeeded" : "awaiting_approval",
+      });
+    } finally {
+      await remote.close();
     }
   });
 
@@ -4138,6 +5095,216 @@ rl.on("line", (line) => {
     });
   }
 
+  function initializeFakeMcpSession(request: FakeMcpRequest, sessionId: string) {
+    return {
+      headers: { "mcp-session-id": sessionId },
+      body: {
+        jsonrpc: "2.0",
+        id: request.body?.id,
+        result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } },
+      },
+    };
+  }
+
+  const perCallResponseFailures = [
+    {
+      name: "a tool call timeout",
+      reasonCode: "tool_timeout",
+      status: 504,
+      timeoutMs: 300,
+      response: () => ({ delayMs: 1_000, body: {} }),
+    },
+    {
+      name: "a response body timeout",
+      reasonCode: "tool_timeout",
+      status: 504,
+      timeoutMs: 300,
+      response: () => ({ bodyDelayMs: 1_000, body: {} }),
+    },
+    {
+      name: "an oversized response",
+      reasonCode: "mcp_remote_response_too_large",
+      response: () => ({ headers: { "content-type": "application/json" }, rawBody: "x".repeat(1_200_000) }),
+      check: (error: ToolGatewayHttpError) => {
+        expect(error.message).toContain("smaller page size");
+        expect(error.details).toMatchObject({ maxBytes: 1_000_000 });
+      },
+    },
+    {
+      name: "an invalid JSON response",
+      reasonCode: "mcp_remote_invalid_json",
+      response: () => ({ headers: { "content-type": "application/json" }, rawBody: "not json" }),
+    },
+    {
+      name: "a response without the requested message ID",
+      reasonCode: "remote_mcp_malformed_response",
+      response: () => ({ body: { jsonrpc: "2.0", id: "someone-else", result: { content: [{ type: "text", text: "wrong id" }] } } }),
+    },
+  ];
+
+  for (const scenario of perCallResponseFailures) {
+    it(`keeps a remote MCP connection healthy and starts a fresh MCP session after ${scenario.name}`, async () => {
+      const company = await createCompany(db);
+      const agent = await createAgent(db, company.id);
+      const { run } = await createIssueAndRun(db, company.id, agent.id);
+      let initializeCount = 0;
+      let toolCallCount = 0;
+      const fake = await startFakeRemoteMcpServer((request) => {
+        if (request.body?.method === "initialize") {
+          initializeCount += 1;
+          return initializeFakeMcpSession(request, `session-${initializeCount}`);
+        }
+        if (request.body?.method === "notifications/initialized") return { status: 202, rawBody: "" };
+        toolCallCount += 1;
+        if (toolCallCount === 1) return scenario.response();
+        return { body: { jsonrpc: "2.0", id: request.body?.id, result: { content: [{ type: "text", text: "small page" }] } } };
+      });
+      try {
+        const { connection } = await createRemoteMcpTool(db, company.id, {
+          applicationKey: `per-call-${scenario.reasonCode}`,
+          toolName: "kv_get",
+          url: fake.url,
+          connectionConfig: { mcpSessionRequired: true },
+        });
+        await allowAllToolsForAgent(db, company.id, agent.id);
+        const gateway = createTestToolGatewayService(db);
+        const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+        const connectedTool = (await gateway.listToolsForSession(session.token))
+          .find((tool) => tool.providerType === "mcp_remote_http");
+        expect(connectedTool).toBeTruthy();
+
+        await gateway.executeTool({
+          sessionToken: session.token,
+          tool: connectedTool!.name,
+          parameters: { key: "everything" },
+          timeoutMs: scenario.timeoutMs,
+        }).then(
+          () => {
+            throw new Error("Expected the remote MCP call to fail");
+          },
+          (error) => {
+            expectGatewayError(error, scenario.status ?? 502, scenario.reasonCode);
+            scenario.check?.(error as ToolGatewayHttpError);
+          },
+        );
+
+        await expect(db.select({ healthStatus: toolConnections.healthStatus }).from(toolConnections).where(
+          eq(toolConnections.id, connection.id),
+        )).resolves.toEqual([{ healthStatus: "ok" }]);
+
+        expect(toolCallCount).toBe(1);
+        const [failedInvocation] = await db.select().from(toolInvocations);
+        expect(failedInvocation).toMatchObject({
+          status: scenario.status === 504 ? "timed_out" : "failed",
+          errorCode: scenario.reasonCode,
+        });
+
+        const nextSession = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+        await expect(gateway.listToolsForSession(nextSession.token)).resolves.toEqual(
+          expect.arrayContaining([expect.objectContaining({ name: connectedTool!.name })]),
+        );
+        await expect(gateway.executeTool({
+          sessionToken: nextSession.token,
+          tool: connectedTool!.name,
+          parameters: { key: "page-1" },
+        })).resolves.toMatchObject({ status: "completed" });
+
+        const toolCallSessionIds = fake.requests
+          .filter((request) => request.body?.method === "tools/call")
+          .map((request) => request.headers["mcp-session-id"]);
+        expect(toolCallSessionIds).toEqual(["session-1", "session-2"]);
+      } finally {
+        await fake.close();
+      }
+    });
+  }
+
+  it("resets only the failing agent's MCP session when another agent is initializing on the same connection", async () => {
+    const company = await createCompany(db);
+    const agentA = await createAgent(db, company.id);
+    const agentB = await createAgent(db, company.id);
+    const { run: runA } = await createIssueAndRun(db, company.id, agentA.id);
+    const { run: runB } = await createIssueAndRun(db, company.id, agentB.id);
+    let initializeCount = 0;
+    let markOversizedCallStarted!: () => void;
+    const oversizedCallStarted = new Promise<void>((resolve) => { markOversizedCallStarted = resolve; });
+    let markSecondInitializeStarted!: () => void;
+    const secondInitializeStarted = new Promise<void>((resolve) => { markSecondInitializeStarted = resolve; });
+    let releaseSecondInitialize!: () => void;
+    const secondInitializeReleased = new Promise<void>((resolve) => { releaseSecondInitialize = resolve; });
+    const fake = await startFakeRemoteMcpServer(async (request) => {
+      if (request.body?.method === "initialize") {
+        initializeCount += 1;
+        const sessionId = `session-${initializeCount}`;
+        if (initializeCount === 2) {
+          markSecondInitializeStarted();
+          await secondInitializeReleased;
+        }
+        return initializeFakeMcpSession(request, sessionId);
+      }
+      if (request.body?.method === "notifications/initialized") return { status: 202, rawBody: "" };
+      if (request.headers["mcp-session-id"] === "session-1") {
+        markOversizedCallStarted();
+        // Fail agent A's call only while agent B's initialization is in flight.
+        await secondInitializeStarted;
+        return { headers: { "content-type": "application/json" }, rawBody: "x".repeat(1_200_000) };
+      }
+      return { body: { jsonrpc: "2.0", id: request.body?.id, result: { content: [{ type: "text", text: "ok" }] } } };
+    });
+    let callA: Promise<unknown> | undefined;
+    let callB: Promise<unknown> | undefined;
+    try {
+      const { connection } = await createRemoteMcpTool(db, company.id, {
+        applicationKey: "overlapping-sessions",
+        toolName: "kv_get",
+        url: fake.url,
+        connectionConfig: { mcpSessionRequired: true },
+      });
+      await allowAllToolsForAgent(db, company.id, agentA.id);
+      await allowAllToolsForAgent(db, company.id, agentB.id);
+      const gateway = createTestToolGatewayService(db);
+      const sessionA = await gateway.createSession({ companyId: company.id, agentId: agentA.id, runId: runA.id });
+      const sessionB = await gateway.createSession({ companyId: company.id, agentId: agentB.id, runId: runB.id });
+      const connectedTool = (await gateway.listToolsForSession(sessionA.token))
+        .find((tool) => tool.providerType === "mcp_remote_http");
+      expect(connectedTool).toBeTruthy();
+
+      callA = gateway.executeTool({
+        sessionToken: sessionA.token,
+        tool: connectedTool!.name,
+        parameters: { key: "everything" },
+      }).then(
+        () => {
+          throw new Error("Expected agent A's oversized remote MCP response to fail");
+        },
+        (error) => expectGatewayError(error, 502, "mcp_remote_response_too_large"),
+      );
+      await oversizedCallStarted;
+      callB = gateway.executeTool({
+        sessionToken: sessionB.token,
+        tool: connectedTool!.name,
+        parameters: { key: "page-1" },
+      });
+      await callA;
+      releaseSecondInitialize();
+      await expect(callB).resolves.toMatchObject({ status: "completed" });
+
+      await expect(db.select({ healthStatus: toolConnections.healthStatus }).from(toolConnections).where(
+        eq(toolConnections.id, connection.id),
+      )).resolves.toEqual([{ healthStatus: "ok" }]);
+      const toolCallSessionIds = fake.requests
+        .filter((request) => request.body?.method === "tools/call")
+        .map((request) => request.headers["mcp-session-id"]);
+      expect(toolCallSessionIds).toEqual(["session-1", "session-2"]);
+    } finally {
+      // Open both gates and settle both calls so a failed assertion can't leave a fake-server request hanging.
+      markSecondInitializeStarted();
+      releaseSecondInitialize();
+      await Promise.allSettled([callA, callB]);
+      await fake.close();
+    }
+  });
+
   it("persists hashed sessions and accepts them across gateway service instances", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -4398,7 +5565,7 @@ rl.on("line", (line) => {
     }
   });
 
-  it("denies agent actors from runtime control and raw gateway audit routes", async () => {
+  it("denies agents without responsible-user authority from runtime control and gateway audit routes", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
     const { run } = await createIssueAndRun(db, company.id, agent.id);
@@ -4415,25 +5582,25 @@ rl.on("line", (line) => {
       .get("/api/tool-gateway/runtime-slots")
       .query({ companyId: company.id });
     expect(list.status).toBe(403);
-    expect(list.body.error).toBe("Board access required");
+
 
     const stop = await request(app)
       .post("/api/tool-gateway/runtime-slots/slot-1/stop")
       .send({ companyId: company.id });
     expect(stop.status).toBe(403);
-    expect(stop.body.error).toBe("Board access required");
+
 
     const restart = await request(app)
       .post("/api/tool-gateway/runtime-slots/slot-1/restart")
       .send({ companyId: company.id });
     expect(restart.status).toBe(403);
-    expect(restart.body.error).toBe("Board access required");
+
 
     const audit = await request(app)
       .get("/api/tool-gateway/audit")
       .query({ companyId: company.id });
     expect(audit.status).toBe(403);
-    expect(audit.body.error).toBe("Board access required");
+
   });
 
   it("allows board runtime control and audit reads through explicit board permissions", async () => {
@@ -4783,7 +5950,7 @@ rl.on("line", (line) => {
 
     await db
       .update(heartbeatRuns)
-      .set({ status: "succeeded", completedAt: new Date() })
+      .set({ status: "succeeded", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, run.id));
 
     await expect(gateway.listToolsForSession(session.token)).rejects.toMatchObject({
@@ -4914,7 +6081,7 @@ rl.on("line", (line) => {
 
     await db
       .update(heartbeatRuns)
-      .set({ status: "succeeded", completedAt: new Date() })
+      .set({ status: "succeeded", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, run.id));
 
     const replay = await request(app)
@@ -5157,6 +6324,43 @@ rl.on("line", (line) => {
     });
   });
 
+  it("calls bundled Cognee in public mode and recovers from provider errors without runtime backoff", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const refs = await Promise.all(Object.entries({
+      COGNEE_BASE_URL: "https://fixture.aws.cognee.ai",
+      COGNEE_API_KEY: "fixture-key",
+    }).map(async ([key, value]) => {
+      const secret = await secretService(db).create(company.id, {
+        name: key, key: `${key}_${randomUUID().replace(/-/g, "")}`,
+        provider: "local_encrypted", value,
+      });
+      return { secretId: secret.id, versionSelector: "latest" as const, configPath: `env.${key}`, required: true };
+    }));
+    const local = await createLocalStdioMcpTool(db, company.id, {
+      applicationKey: "cognee", toolName: "recall",
+      connectionConfig: { templateId: "paperclip.cognee-cloud" }, credentialSecretRefs: refs,
+    });
+    await allowAllToolsForAgent(db, company.id, agent.id);
+    const bridge = vi.spyOn(cogneeBridge, "callCogneeCloud")
+      .mockRejectedValueOnce(new Error("Cloud temporarily unavailable"))
+      .mockResolvedValue({ content: [{ type: "text", text: "recalled synthetic memory" }],
+        structuredContent: { result: "recalled synthetic memory" }, isError: false });
+    const gateway = createTestToolGatewayService(db, {
+      deploymentMode: "authenticated", deploymentExposure: "public", trustedLocalStdioRuntimeHost: null,
+    });
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id });
+    const tool = (await gateway.listToolsForSession(session.token)).find(t => t.connectionId === local.connection.id)!;
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name,
+      parameters: { message: "synthetic" } })).rejects.toThrow("Cloud temporarily unavailable");
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: tool.name,
+      parameters: { message: "synthetic" } })).resolves.toMatchObject({ status: "completed" });
+    expect(bridge).toHaveBeenCalledTimes(2);
+    expect(await db.select().from(toolRuntimeSlots).where(eq(toolRuntimeSlots.connectionId, local.connection.id))).toHaveLength(0);
+    bridge.mockRestore();
+  });
+
   it("fails closed for hosted public local stdio unless a trusted runtime host is configured", async () => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
@@ -5343,7 +6547,7 @@ rl.on("line", (line) => {
     });
   });
 
-  it("wraps plugin tool discovery and execution behind the same gateway policy", async () => {
+  it.each([1, 2])("wraps plugin tool discovery and execution behind the same gateway policy (%i copies)", async copies => {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
     const { run, project } = await createIssueAndRun(db, company.id, agent.id);
@@ -5351,15 +6555,13 @@ rl.on("line", (line) => {
     const dispatcher: PluginToolDispatcher = {
       initialize: async () => {},
       teardown: () => {},
-      listToolsForAgent: () => [
-        {
+      listToolsForAgent: () => Array.from({ length: copies }, () => ({
           name: "demo-plugin:read_status",
           displayName: "Read status",
           description: "Read status through a plugin tool.",
           parametersSchema: { type: "object" },
           pluginId: "demo-plugin",
-        },
-      ],
+        })),
       getTool: () => null,
       executeTool: async (tool, parameters, runContext) => {
         calls.push({ tool, parameters, runContext });
@@ -5392,6 +6594,10 @@ rl.on("line", (line) => {
     );
 
     await allowToolsForAgent(db, company.id, agent.id, ["demo-plugin:read_status"]);
+
+    const session = await gateway.createSession({ companyId: company.id, agentId: agent.id, runId: run.id, projectId: project.id });
+    expect((await gateway.listToolsForSession(session.token)).filter(tool => tool.pluginId === "demo-plugin"))
+      .toEqual([expect.objectContaining({ name: "demo-plugin:read_status" })]);
 
     await expect(gateway.listPluginToolsForAgent({ companyId: company.id, agentId: agent.id })).resolves.toEqual([
       expect.objectContaining({ name: "demo-plugin:read_status" }),

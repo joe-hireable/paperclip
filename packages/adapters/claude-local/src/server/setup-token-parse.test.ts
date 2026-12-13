@@ -337,6 +337,14 @@ describe("parseSetupTokenPrompt", () => {
     expect(parseSetupTokenPrompt(completeOutput(withKey))).toBeNull();
   });
 
+  it("skips the 2.1.291 copy hint between the URL and the prompt", () => {
+    const hint = chaSpaced("Hold Shift while selecting to use your terminal's native copy".split(" "));
+    const text = [PREAMBLE_LINE, hardWrap(CLAUDE_COM_URL, 130), "", hint, "", "", PROMPT_LINE].join("\n");
+    const result = parseSetupTokenPrompt(text);
+    expect(result?.url).toBe(CLAUDE_COM_URL);
+    expect(result?.prompt).toBe(SETUP_TOKEN_PROMPT);
+  });
+
   it("returns null when a code-like value sits on the line after the URL", () => {
     // The line right after the URL must hold the browser-code prompt. A code-like
     // value on that line cannot bind, so the parser returns null.
@@ -659,6 +667,21 @@ describe("parseSetupTokenCredential", () => {
 
   it("returns null when the after-anchor is absent", () => {
     const text = [SETUP_TOKEN_BEFORE_ANCHOR, "", FULL_TOKEN].join("\n");
+    expect(parseSetupTokenCredential(text)).toBeNull();
+  });
+
+  it.each(["less than a day", "1 day", "364 days", "365 days", "366 days", "11 months", "1 year"])("reads the token when the before-anchor says it is valid for %s", (validity) => {
+    const text = [`Your OAuth token (valid for ${validity}):`, "", FULL_TOKEN, "", SETUP_TOKEN_AFTER_ANCHOR].join("\n");
+    expect(parseSetupTokenCredential(text)).toBe(FULL_TOKEN);
+  });
+
+  it("returns null when the before-anchor line carries extra prose", () => {
+    const text = ["Your OAuth token (valid for 1 year): keep it", "", FULL_TOKEN, "", SETUP_TOKEN_AFTER_ANCHOR].join("\n");
+    expect(parseSetupTokenCredential(text)).toBeNull();
+  });
+
+  it("returns null when two before-anchor lines with different validity appear", () => {
+    const text = ["Your OAuth token (valid for 1 year):", "Your OAuth token (valid for 365 days):", FULL_TOKEN, SETUP_TOKEN_AFTER_ANCHOR].join("\n");
     expect(parseSetupTokenCredential(text)).toBeNull();
   });
 

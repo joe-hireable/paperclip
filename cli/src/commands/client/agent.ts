@@ -1,4 +1,4 @@
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import {
   agentSkillSyncSchema,
   createAgentSchema,
@@ -21,6 +21,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import pc from "picocolors";
+import { ApiRequestError, type PaperclipApiClient } from "../../client/http.js";
 import {
   addCommonClientOptions,
   apiPath,
@@ -57,6 +59,7 @@ interface AgentWakeOptions extends BaseClientOptions {
 }
 
 interface AgentJsonPayloadOptions extends BaseClientOptions {
+  runner?: "auto" | "paperclip" | "legacy";
   companyId?: string;
   payloadJson: string;
 }
@@ -76,12 +79,15 @@ interface AgentSkillsSyncOptions extends BaseClientOptions {
 
 interface AgentInstructionsFileOptions extends BaseClientOptions {
   path: string;
+  yes?: boolean;
 }
 
 interface AgentInstructionsFilePutOptions extends BaseClientOptions {
   path: string;
   content?: string;
   contentFile?: string;
+  baseRevisionId?: string;
+  baseHash?: string;
   clearLegacyPromptTemplate?: boolean;
 }
 
@@ -348,10 +354,11 @@ export function registerAgentCommands(program: Command): void {
       .description("Create an agent from a JSON payload")
       .option("-C, --company-id <id>", "Company ID")
       .requiredOption("--payload-json <json>", "CreateAgent JSON payload")
+      .option("--runner <runner>", "Runner: auto (default), paperclip, or legacy")
       .action(async (opts: AgentJsonPayloadOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
-          const payload = createAgentSchema.parse(parseJson(opts.payloadJson));
+          const payload = createAgentSchema.parse({ ...parseJsonObject(opts.payloadJson), ...(opts.runner ? { runner: opts.runner } : {}) });
           const created = await ctx.api.post<Agent>(apiPath`/api/companies/${ctx.companyId}/agents`, payload);
           printOutput(created, { json: ctx.json });
         } catch (err) {
@@ -367,10 +374,11 @@ export function registerAgentCommands(program: Command): void {
       .description("Create an agent hire request")
       .option("-C, --company-id <id>", "Company ID")
       .requiredOption("--payload-json <json>", "CreateAgentHire JSON payload")
+      .option("--runner <runner>", "Runner: auto (default), paperclip, or legacy")
       .action(async (opts: AgentJsonPayloadOptions) => {
         try {
           const ctx = resolveCommandContext(opts, { requireCompany: true });
-          const result = await ctx.api.post(apiPath`/api/companies/${ctx.companyId}/agent-hires`, parseJson(opts.payloadJson));
+          const result = await ctx.api.post(apiPath`/api/companies/${ctx.companyId}/agent-hires`, { ...parseJsonObject(opts.payloadJson), ...(opts.runner ? { runner: opts.runner } : {}) });
           printOutput(result, { json: ctx.json });
         } catch (err) {
           handleCommandError(err);
@@ -693,18 +701,41 @@ export function registerAgentCommands(program: Command): void {
       .requiredOption("--path <path>", "Bundle-relative file path")
       .option("--content <text>", "File content")
       .option("--content-file <path>", "Read file content from disk")
+      .option("--base-revision-id <id>", "Base revision id for entry-file writes. Fetched automatically when omitted; pass \"null\" for the first write to a file that does not exist yet")
+      .addOption(new Option("--base-hash <hash>", "Required when writing another file in a managed bundle. Use contentHash from the instructions-file:get response, or null for a new file").conflicts("baseRevisionId"))
       .option("--clear-legacy-prompt-template", "Clear legacy prompt template")
       .action(async (agentId: string, opts: AgentInstructionsFilePutOptions) => {
         try {
           const ctx = resolveCommandContext(opts);
           const content = opts.contentFile ? await fs.readFile(opts.contentFile, "utf8") : opts.content;
+
+          let resolvedBaseRevisionId: string | null | undefined = opts.baseRevisionId === "null" ? null : opts.baseRevisionId;
+          if (resolvedBaseRevisionId === undefined && opts.baseHash === undefined) {
+            resolvedBaseRevisionId = await fetchCurrentRevisionId(ctx.api, agentId, opts.path);
+          }
+
           const payload = upsertAgentInstructionsFileSchema.parse({
             path: opts.path,
             content,
+            baseRevisionId: resolvedBaseRevisionId,
+            baseHash: opts.baseHash === "null" ? null : opts.baseHash,
             clearLegacyPromptTemplate: Boolean(opts.clearLegacyPromptTemplate),
           });
-          const result = await ctx.api.put(apiPath`/api/agents/${agentId}/instructions-bundle/file`, payload);
-          printOutput(result, { json: ctx.json });
+          try {
+            const result = await ctx.api.put(apiPath`/api/agents/${agentId}/instructions-bundle/file`, payload);
+            printOutput(result, { json: ctx.json });
+          } catch (err) {
+            if (err instanceof ApiRequestError && err.status === 409) {
+              const details = err.details as Record<string, unknown> | undefined;
+              const code = details?.code;
+              if (code === "INSTRUCTION_REVISION_CONFLICT") {
+                const currentId = details?.currentRevisionId ?? "(unknown)";
+                console.error(pc.red(`Conflict: the instructions file was modified since the base revision (current revision: ${currentId}). Re-read the file and retry.`));
+                process.exit(1);
+              }
+            }
+            throw err;
+          }
         } catch (err) {
           handleCommandError(err);
         }
@@ -717,8 +748,10 @@ export function registerAgentCommands(program: Command): void {
       .description("Delete an agent instructions file")
       .argument("<agentId>", "Agent ID")
       .requiredOption("--path <path>", "Bundle-relative file path")
+      .option("--yes", "Confirm deletion")
       .action(async (agentId: string, opts: AgentInstructionsFileOptions) => {
         try {
+          if (!opts.yes) throw new Error("Refusing to delete without --yes");
           const ctx = resolveCommandContext(opts);
           const query = new URLSearchParams({ path: opts.path });
           const result = await ctx.api.delete(`${apiPath`/api/agents/${agentId}/instructions-bundle/file`}?${query.toString()}`);
@@ -882,4 +915,21 @@ function parseJson(value: string): unknown {
 function parseCsv(value: string | undefined): string[] {
   if (!value) return [];
   return value.split(",").map((part) => part.trim()).filter(Boolean);
+}
+
+interface InstructionsFileGetResponse {
+  revision?: { id: string };
+}
+
+async function fetchCurrentRevisionId(api: PaperclipApiClient, agentId: string, filePath: string): Promise<string | null> {
+  const query = new URLSearchParams({ path: filePath });
+  try {
+    const response = await api.get<InstructionsFileGetResponse>(`${apiPath`/api/agents/${agentId}/instructions-bundle/file`}?${query.toString()}`);
+    return response?.revision?.id ?? null;
+  } catch (err) {
+    if (err instanceof ApiRequestError && err.status === 404) {
+      return null;
+    }
+    throw err;
+  }
 }

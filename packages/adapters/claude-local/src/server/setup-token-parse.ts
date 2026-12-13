@@ -181,6 +181,10 @@ const URL_PREAMBLE_RE = /the url below to sign in/i;
 // the line.
 const PROMPT_LINE_RE = /^Paste code here if prompted\b[\s>*]*$/;
 
+// The copy hint that `claude` 2.1.291 prints between the URL block and the
+// prompt. The parser skips this exact line and binds no value from it.
+const COPY_HINT_LINE_RE = /^Hold\s+Shift\s+while\s+selecting\s+to\s+use\s+your\s+terminal['’]s\s+native\s+copy\.?$/i;
+
 // The maximum number of characters between the end of the URL preamble line and
 // the start of the URL. The Claude UI prints the URL right after the preamble.
 // The parser accepts a URL start only inside this window, so a URL far from the
@@ -363,9 +367,11 @@ function reassembleUrl(lines: string[], startLine: number): SetupTokenUrlMatch |
  * line after the URL block. The parser reads the non-blank lines after the URL
  * end line. The Claude UI can emit one full URL line per wrapped display row, so
  * it repeats the same full authorization URL on a few consecutive lines. The
- * parser skips a line that repeats `url`, then binds the prompt on the first
- * non-blank, non-repeat line. That line must match the exact prompt shape.
- * Returns null when the first non-blank, non-repeat line is not the prompt.
+ * parser skips a line that repeats `url`. The `claude` 2.1.291 UI also prints a
+ * copy hint before the prompt, so the parser skips a line that matches {@link
+ * COPY_HINT_LINE_RE}. The parser then binds the prompt on the first non-blank
+ * line that is not a repeat and not the copy hint. That line must match the
+ * exact prompt shape. Returns null when that line is not the prompt.
  */
 function findBrowserCodePrompt(lines: string[], endLine: number, url: string): string | null {
   for (let i = endLine + 1; i < lines.length; i += 1) {
@@ -375,6 +381,7 @@ function findBrowserCodePrompt(lines: string[], endLine: number, url: string): s
     // punctuation first, the same way the repeated-URL comparison needs, so a
     // repeated URL with a trailing punctuation mark still matches.
     if (trimmed.replace(TRAILING_PUNCTUATION_RE, "") === url) continue;
+    if (COPY_HINT_LINE_RE.test(trimmed)) continue;
     return PROMPT_LINE_RE.test(trimmed) ? SETUP_TOKEN_PROMPT : null;
   }
   return null;
@@ -430,6 +437,7 @@ export const SETUP_TOKEN_PREFIX = "sk-ant-oat01-";
 // The line that introduces the token. The success screen prints this exact line
 // right before the token block. The token parser binds the token to this anchor.
 export const SETUP_TOKEN_BEFORE_ANCHOR = "Your OAuth token (valid for 1 year):";
+export const SETUP_TOKEN_BEFORE_ANCHOR_RE = /^Your OAuth token \(valid for [^():]{1,40}\):$/;
 
 // The line that follows the token. The success screen prints this exact line
 // right after the token block. The token parser binds the token to this anchor.
@@ -453,10 +461,11 @@ const FULL_TOKEN_RE = /^sk-ant-oat01-[A-Za-z0-9_-]{20,}$/;
  * null when no line matches. Returns null when more than one line matches, so a
  * duplicate success block fails closed.
  */
-function singleAnchorIndex(lines: string[], anchor: string): number | null {
+function singleAnchorIndex(lines: string[], anchor: string | RegExp): number | null {
   let found: number | null = null;
   for (let i = 0; i < lines.length; i += 1) {
-    if (lines[i].trim() !== anchor) continue;
+    const line = lines[i].trim();
+    if (typeof anchor === "string" ? line !== anchor : !anchor.test(line)) continue;
     if (found !== null) return null;
     found = i;
   }
@@ -495,7 +504,7 @@ export function parseSetupTokenCredential(text: string): string | null {
   const normalized = clean.replace(/\r\n|\r/g, "\n");
   const lines = normalized.split("\n");
 
-  const beforeIndex = singleAnchorIndex(lines, SETUP_TOKEN_BEFORE_ANCHOR);
+  const beforeIndex = singleAnchorIndex(lines, SETUP_TOKEN_BEFORE_ANCHOR_RE);
   const afterIndex = singleAnchorIndex(lines, SETUP_TOKEN_AFTER_ANCHOR);
   if (beforeIndex === null || afterIndex === null) return null;
   if (afterIndex <= beforeIndex) return null;

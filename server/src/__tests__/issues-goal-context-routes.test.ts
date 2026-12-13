@@ -13,7 +13,6 @@ const mockIssueService = vi.hoisted(() => ({
   getComment: vi.fn(),
   listBlockerAttention: vi.fn(),
   listReviewAttention: vi.fn(),
-  listProductivityReviews: vi.fn(),
   getCurrentScheduledRetry: vi.fn(),
   getActiveInboxArchiveFields: vi.fn(),
   listAttachments: vi.fn(),
@@ -35,7 +34,8 @@ const mockDocumentsService = vi.hoisted(() => ({
 }));
 
 const mockExecutionWorkspaceService = vi.hoisted(() => ({
-  getById: vi.fn(),
+  getById: vi.fn(() => { throw new Error("Task routes must not inspect a workspace"); }),
+  getStoredById: vi.fn(),
 }));
 
 const mockAccessService = vi.hoisted(() => ({
@@ -100,6 +100,11 @@ const mockDb = vi.hoisted(() => ({
   execute: vi.fn(),
 }));
 
+vi.mock("../services/task-interruption-presentation.js", () => ({
+  taskInterruptionPresentation: vi.fn(async () => null),
+  taskInterruptionPresentations: vi.fn(async () => new Map()),
+}));
+
 vi.mock("../services/index.js", () => ({
   companyService: () => ({
     getById: vi.fn(async () => ({ id: "company-1" })),
@@ -140,7 +145,7 @@ vi.mock("../services/execution-workspaces.js", () => ({
   STALE_REOPEN_PENDING_CONSUMPTION_GRACE_MS: 5 * 60 * 1000,
 }));
 
-function createApp() {
+function createApp(actorOverrides: Record<string, unknown> = {}) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -150,6 +155,7 @@ function createApp() {
       companyIds: ["company-1"],
       source: "local_implicit",
       isInstanceAdmin: false,
+      ...actorOverrides,
     };
     next();
   });
@@ -191,7 +197,7 @@ const projectGoal = {
   updatedAt: new Date("2026-03-20T00:00:00Z"),
 };
 
-describe.sequential("issue goal context routes", () => {
+describe("issue goal context routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockAccessService.decide.mockResolvedValue({
@@ -212,16 +218,16 @@ describe.sequential("issue goal context routes", () => {
     mockIssueService.getComment.mockResolvedValue(null);
     mockIssueService.listBlockerAttention.mockResolvedValue(new Map());
     mockIssueService.listReviewAttention.mockResolvedValue(new Map());
-    mockIssueService.listProductivityReviews.mockResolvedValue(new Map());
     mockIssueService.getCurrentScheduledRetry.mockResolvedValue(null);
     mockIssueService.getActiveInboxArchiveFields.mockResolvedValue({});
     mockIssueService.listAttachments.mockResolvedValue([]);
     mockDocumentsService.getIssueDocumentPayload.mockResolvedValue({});
     mockDocumentsService.getIssueDocumentByKey.mockResolvedValue(null);
-    mockExecutionWorkspaceService.getById.mockResolvedValue(null);
+    mockExecutionWorkspaceService.getStoredById.mockResolvedValue(null);
     const emptyQuery: any = {};
     emptyQuery.from = vi.fn(() => emptyQuery);
     emptyQuery.innerJoin = vi.fn(() => emptyQuery);
+    emptyQuery.leftJoin = vi.fn(() => emptyQuery);
     emptyQuery.where = vi.fn(() => emptyQuery);
     emptyQuery.orderBy = vi.fn(() => emptyQuery);
     emptyQuery.limit = vi.fn(async () => []);
@@ -267,6 +273,96 @@ describe.sequential("issue goal context routes", () => {
       id === projectGoal.id ? projectGoal : null,
     );
     mockGoalService.getDefaultCompanyGoal.mockResolvedValue(null);
+  });
+
+  it.each(["", "/heartbeat-context"])("reads historical review tasks without computed productivity fields: %s", async (suffix) => {
+    mockIssueService.getById.mockResolvedValue({
+      ...legacyProjectLinkedIssue,
+      originKind: "issue_productivity_review",
+      originId: "historical-source",
+    });
+    const res = await request(createApp()).get(`/api/issues/${legacyProjectLinkedIssue.id}${suffix}`);
+    expect(res.status).toBe(200);
+    const issue = suffix ? res.body.issue : res.body;
+    expect(issue).toMatchObject({
+      originKind: "issue_productivity_review",
+      originId: "historical-source",
+      assigneeAgentId: legacyProjectLinkedIssue.assigneeAgentId,
+      status: legacyProjectLinkedIssue.status,
+    });
+    expect(issue).not.toHaveProperty("productivityReview");
+  });
+
+  it.each(["board", "agent"])("returns full execution authority for an authorised %s without workspace hydration", async (actorType) => {
+    const description = "Original human request — preserve every character. ".repeat(100);
+    const assigneeAdapterOverrides = {
+      executionBinding: {
+        bindingId: "55555555-5555-4555-8555-555555555555",
+        model: "synthetic-model",
+        requiredCapabilities: ["text", "local_shell", "patch_proposal"],
+        dataClass: "private",
+        reason: "Use the qualified execution binding",
+        evidenceRefs: ["synthetic-qualification-evidence"],
+      },
+    };
+    mockIssueService.getById.mockResolvedValueOnce({
+      ...legacyProjectLinkedIssue,
+      description,
+      assigneeAdapterOverrides,
+      executionWorkspaceId: "66666666-6666-4666-8666-666666666666",
+    });
+    mockExecutionWorkspaceService.getById.mockRejectedValue(new Error("Workspace hydration must not run"));
+
+    const res = await request(createApp(actorType === "agent" ? {
+      type: "agent",
+      agentId: legacyProjectLinkedIssue.assigneeAgentId,
+      companyId: "company-1",
+      source: "agent_key",
+    } : {})).get(`/api/issues/${legacyProjectLinkedIssue.id}?view=execution-authority`);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      id: legacyProjectLinkedIssue.id,
+      companyId: "company-1",
+      projectId: legacyProjectLinkedIssue.projectId,
+      assigneeAgentId: legacyProjectLinkedIssue.assigneeAgentId,
+      status: "todo",
+      description,
+      assigneeAdapterOverrides,
+    });
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({ action: "issue:read" }));
+    expect(mockIssueService.getAncestors).not.toHaveBeenCalled();
+    expect(mockDocumentsService.getIssueDocumentPayload).not.toHaveBeenCalled();
+    expect(mockExecutionWorkspaceService.getById).not.toHaveBeenCalled();
+    expect(mockWorkProductService.listForIssue).not.toHaveBeenCalled();
+  });
+
+  it.each(["view=", "view=unknown", "view=execution-authority&view=execution-authority"])("rejects invalid issue view %s", async (query) => {
+    const res = await request(createApp()).get(`/api/issues/${legacyProjectLinkedIssue.id}?${query}`);
+    expect(res.status).toBe(400);
+    expect(res.body).not.toHaveProperty("description");
+    expect(mockIssueService.getAncestors).not.toHaveBeenCalled();
+  });
+
+  it.each(["execution-authority", "unknown"])("keeps cross-company issue existence private before validating view %s", async (view) => {
+    const res = await request(createApp({
+      type: "agent",
+      companyId: "another-company",
+      agentId: "another-agent",
+      source: "agent_key",
+    })).get(`/api/issues/${legacyProjectLinkedIssue.id}?view=${view}`);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "Issue not found" });
+    expect(mockAccessService.decide).not.toHaveBeenCalled();
+    expect(mockIssueService.getAncestors).not.toHaveBeenCalled();
+  });
+
+  it("preserves issue-read denial before returning execution authority", async () => {
+    mockAccessService.decide.mockResolvedValueOnce({ allowed: false });
+    const res = await request(createApp()).get(`/api/issues/${legacyProjectLinkedIssue.id}?view=execution-authority`);
+    expect(res.status).toBe(403);
+    expect(res.body).not.toHaveProperty("description");
+    expect(mockIssueService.getAncestors).not.toHaveBeenCalled();
   });
 
   it("surfaces the project goal from GET /issues/:id when the issue has no direct goal", async () => {
@@ -371,7 +467,7 @@ describe.sequential("issue goal context routes", () => {
         updatedAt: new Date("2026-03-20T00:00:00Z"),
       },
     });
-    mockExecutionWorkspaceService.getById.mockResolvedValueOnce({
+    mockExecutionWorkspaceService.getStoredById.mockResolvedValueOnce({
       id: workspaceId,
       companyId: "company-1",
       projectId: legacyProjectLinkedIssue.projectId,
@@ -445,6 +541,9 @@ describe.sequential("issue goal context routes", () => {
     );
     expect(mockGoalService.getDefaultCompanyGoal).not.toHaveBeenCalled();
     expect(res.body.attachments).toEqual([]);
+    expect(res.body.taskQuestionContext).toEqual({
+      questions: [], truncated: false, guidance: expect.stringContaining("Historical questions remain answerable"),
+    });
   });
 
   it("preserves direct continuation summary lookup in GET /issues/:id/heartbeat-context", async () => {
@@ -501,12 +600,12 @@ describe.sequential("issue goal context routes", () => {
     ]);
   });
 
-  it("surfaces the current execution workspace from GET /issues/:id/heartbeat-context", async () => {
+  it.each(["", "/heartbeat-context"])("reads stored workspace context without Git inspection: %s", async (suffix) => {
     mockIssueService.getById.mockResolvedValue({
       ...legacyProjectLinkedIssue,
       executionWorkspaceId: "55555555-5555-4555-8555-555555555555",
     });
-    mockExecutionWorkspaceService.getById.mockResolvedValue({
+    mockExecutionWorkspaceService.getStoredById.mockResolvedValue({
       id: "55555555-5555-4555-8555-555555555555",
       name: "PAP-581 workspace",
       mode: "isolated_workspace",
@@ -524,11 +623,12 @@ describe.sequential("issue goal context routes", () => {
     });
 
     const res = await request(createApp()).get(
-      "/api/issues/11111111-1111-4111-8111-111111111111/heartbeat-context",
+      `/api/issues/11111111-1111-4111-8111-111111111111${suffix}`,
     );
 
     expect(res.status).toBe(200);
-    expect(mockExecutionWorkspaceService.getById).toHaveBeenCalledWith("55555555-5555-4555-8555-555555555555");
+    expect(mockExecutionWorkspaceService.getById).not.toHaveBeenCalled();
+    expect(mockExecutionWorkspaceService.getStoredById).toHaveBeenCalledWith("company-1", "55555555-5555-4555-8555-555555555555", { includeRuntimeServices: true });
     expect(res.body.currentExecutionWorkspace).toEqual(expect.objectContaining({
       id: "55555555-5555-4555-8555-555555555555",
       mode: "isolated_workspace",

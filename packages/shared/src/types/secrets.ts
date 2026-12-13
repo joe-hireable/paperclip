@@ -1,3 +1,4 @@
+import type { AgentAppearance } from "../agent-appearance.js";
 import type {
   SecretAccessOutcome,
   SecretBindingTargetType,
@@ -146,9 +147,12 @@ export interface AwsSecretsManagerProviderConfig {
 }
 
 export interface GcpSecretManagerProviderConfig {
+  /** Project ID or number. Required for runtime resolution. */
   projectId?: string | null;
-  location?: string | null;
+  location?: "global" | null;
+  /** Informational metadata only; Google Secret Manager has no namespaces. */
   namespace?: string | null;
+  /** If set, linked secret names must begin with this prefix. */
   secretNamePrefix?: string | null;
 }
 
@@ -364,6 +368,8 @@ export type SecretProposalStatus =
 
 /** Minimal agent reference surfaced on a proposal (proposer / binding target). */
 export interface SecretProposalAgentRef {
+  appearance?: AgentAppearance | null;
+  avatarUrl?: string;
   id: string;
   name: string;
   /** lucide icon slug, if the agent has one. */

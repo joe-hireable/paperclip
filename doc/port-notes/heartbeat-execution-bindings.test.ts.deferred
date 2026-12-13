@@ -1,0 +1,4 @@
+Ported. The live suite is `server/src/__tests__/heartbeat-execution-bindings.test.ts`.
+
+This note file is kept so `doc/port-notes` still lists the original deferred item.
+Behavior adaptations versus the backup branch are recorded in `PORT-STATUS.md`.

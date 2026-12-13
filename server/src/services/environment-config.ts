@@ -17,7 +17,7 @@ import { unprocessable } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
 import { secretService } from "./secrets.js";
 import {
-  resolvePluginSandboxProviderDriverByKey,
+  resolvePluginSandboxProviderConfigSchema,
   validatePluginEnvironmentDriverConfig,
   validatePluginSandboxProviderConfig,
 } from "./plugin-environment-driver.js";
@@ -111,6 +111,8 @@ const pluginSandboxEnvironmentConfigSchema = z.object({
 }).catchall(z.unknown());
 
 const pluginEnvironmentConfigSchema = z.object({
+  runnerLifecycleMode: z.enum(["inherit", "per_turn", "warm"]).optional(),
+  runnerIdleTimeoutMs: z.number().int().positive().max(86_400_000).optional(),
   pluginKey: z.string().min(1),
   driverKey: z.string().min(1).regex(
     /^[a-z0-9][a-z0-9._-]*$/,
@@ -177,14 +179,10 @@ async function getSandboxProviderConfigSchema(
   db: Db,
   provider: string,
 ): Promise<Record<string, unknown> | null> {
-  const resolved = await resolvePluginSandboxProviderDriverByKey({
+  return resolvePluginSandboxProviderConfigSchema({
     db,
     driverKey: provider,
   });
-  const schema = resolved?.driver.configSchema;
-  return schema && typeof schema === "object" && !Array.isArray(schema)
-    ? schema as Record<string, unknown>
-    : null;
 }
 
 export async function resolveSandboxProviderSecretRefPaths(
@@ -296,6 +294,7 @@ async function resolveConfigSecretRefsForRuntime(input: {
   companyId: string;
   config: Record<string, unknown>;
   schema: Record<string, unknown> | null;
+  readOnlyInspection?: boolean;
   context: {
     consumerId: string;
     issueId?: string | null;
@@ -315,7 +314,10 @@ async function resolveConfigSecretRefsForRuntime(input: {
     nextConfig = writeConfigValueAtPath(
       nextConfig,
       path,
-      await secrets.resolveSecretValue(input.companyId, trimmed, "latest", {
+      input.readOnlyInspection ? await secrets.resolveSecretValueForReadOnlyEnvironmentInspection(input.companyId, trimmed, "latest", {
+        environmentId: input.context.consumerId, configPath: path,
+        issueId: input.context.issueId, heartbeatRunId: input.context.heartbeatRunId,
+      }) : await secrets.resolveSecretValue(input.companyId, trimmed, "latest", {
         consumerType: "environment",
         consumerId: input.context.consumerId,
         actorType: "system",
@@ -329,19 +331,44 @@ async function resolveConfigSecretRefsForRuntime(input: {
   return nextConfig;
 }
 
+type ProbeAccessContext = {
+  actorType: "agent" | "user";
+  actorId: string;
+  actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "mcp_oauth" | "cloud_tenant";
+  heartbeatRunId?: string | null;
+};
+
+async function resolveProbeSecretValue(input: {
+  db: Db;
+  companyId: string;
+  secretId: string;
+  version: number | "latest";
+  configPath: string;
+  accessContext?: ProbeAccessContext;
+}): Promise<string> {
+  return secretService(input.db).resolveSecretValueForEphemeralAccess(
+    input.companyId,
+    input.secretId,
+    input.version,
+    {
+      consumerType: "system",
+      consumerId: "environment-probe-config",
+      configPath: input.configPath,
+      actorType: input.accessContext?.actorType ?? "system",
+      actorId: input.accessContext?.actorId ?? null,
+      actorSource: input.accessContext?.actorSource,
+      heartbeatRunId: input.accessContext?.heartbeatRunId ?? null,
+    },
+  );
+}
+
 async function resolveConfigSecretRefsForProbe(input: {
   db: Db;
   companyId: string;
   config: Record<string, unknown>;
   schema: Record<string, unknown> | null;
-  accessContext?: {
-    actorType: "agent" | "user";
-    actorId: string;
-    actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "cloud_tenant";
-    heartbeatRunId?: string | null;
-  };
+  accessContext?: ProbeAccessContext;
 }): Promise<Record<string, unknown>> {
-  const secrets = secretService(input.db);
   let nextConfig = { ...input.config };
   for (const path of collectSecretRefPaths(input.schema)) {
     const current = canonicalizeSecretRefValue(readConfigValueAtPath(nextConfig, path), path);
@@ -354,14 +381,13 @@ async function resolveConfigSecretRefsForProbe(input: {
     nextConfig = writeConfigValueAtPath(
       nextConfig,
       path,
-      await secrets.resolveSecretValueForEphemeralAccess(input.companyId, trimmed, "latest", {
-        consumerType: "system",
-        consumerId: "environment-probe-config",
+      await resolveProbeSecretValue({
+        db: input.db,
+        companyId: input.companyId,
+        secretId: trimmed,
+        version: "latest",
         configPath: path,
-        actorType: input.accessContext?.actorType ?? "system",
-        actorId: input.accessContext?.actorId ?? null,
-        actorSource: input.accessContext?.actorSource,
-        heartbeatRunId: input.accessContext?.heartbeatRunId ?? null,
+        accessContext: input.accessContext,
       }),
     );
   }
@@ -479,12 +505,7 @@ export function normalizeEnvironmentConfigForProbe(input: {
   companyId: string;
   driver: EnvironmentDriver;
   config: Record<string, unknown> | null | undefined;
-  accessContext?: {
-    actorType: "agent" | "user";
-    actorId: string;
-    actorSource?: "local_implicit" | "session" | "board_key" | "agent_key" | "agent_jwt" | "cloud_tenant";
-    heartbeatRunId?: string | null;
-  };
+  accessContext?: ProbeAccessContext;
   pluginWorkerManager?: PluginWorkerManager;
 }): Promise<Record<string, unknown>> | Record<string, unknown> {
   if (input.driver === "ssh") {
@@ -492,6 +513,20 @@ export function normalizeEnvironmentConfigForProbe(input: {
     if (!parsed.success) {
       throw unprocessable(toErrorMessage(parsed.error), {
         issues: parsed.error.issues,
+      });
+    }
+    if (!parsed.data.privateKey && parsed.data.privateKeySecretRef) {
+      const binding = parsed.data.privateKeySecretRef;
+      return resolveProbeSecretValue({
+        db: input.db,
+        companyId: input.companyId,
+        secretId: binding.secretId,
+        version: binding.version ?? "latest",
+        configPath: "privateKeySecretRef",
+        accessContext: input.accessContext,
+      }).then((privateKey): Record<string, unknown> => {
+        const resolved: SshEnvironmentConfig = { ...parsed.data, privateKey };
+        return { ...resolved };
       });
     }
     return parsed.data satisfies SshEnvironmentConfig;
@@ -660,6 +695,9 @@ export async function resolveEnvironmentDriverConfigForRuntime(
     // but must still resolve the active custom image as prepared runtime
     // configuration and tooling so the test reflects what real agent runs use.
     applyCustomImageTemplate?: boolean;
+    readOnlyCustomImageTemplate?: boolean;
+    readOnlyInspection?: boolean;
+    onResolvedCustomImageTemplate?: (identity: { id: string; capturedAt: string | null; templateKind: string; bindingField: string }) => void;
   },
 ): Promise<ParsedEnvironmentConfig> {
   const parsed = parseEnvironmentDriverConfig(environment);
@@ -704,6 +742,7 @@ export async function resolveEnvironmentDriverConfigForRuntime(
         companyId,
         config: parsed.config as Record<string, unknown>,
         schema,
+        readOnlyInspection: context?.readOnlyInspection,
         context: {
           consumerId: environmentId!,
           issueId: context?.issueId ?? null,
@@ -729,6 +768,8 @@ export async function resolveEnvironmentDriverConfigForRuntime(
             // are excluded when the template's source fingerprint is computed,
             // so they must be excluded when re-checking it here.
             secretRefExcludePaths: collectSecretRefPaths(schema),
+            readOnly: context?.readOnlyCustomImageTemplate,
+            onResolvedTemplate: context?.onResolvedCustomImageTemplate,
           })
         : runtimeConfig,
     };
