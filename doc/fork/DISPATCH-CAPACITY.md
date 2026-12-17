@@ -79,13 +79,22 @@ Behaviour:
   settles it.
 - Claims are serialized in-process with a reservation for rows that are about
   to commit, so two agents cannot both take the last slot.
-- When any agent's queue pass finishes, agents that were waiting for a slot are
-  retried in the order they started waiting. A 30-second re-check covers
-  terminal paths that do not run a queue pass.
+- Agents waiting for a slot are served in the order they started waiting. A
+  start that does not come from that line (an agent promoting its own next run
+  after one finishes, or a fresh wake) does not take a slot ahead of an earlier
+  waiter on the same cap: the agent joins the back of the line and the line is
+  served. A busy agent therefore cannot keep reclaiming the slot its own run
+  just freed.
+- When any agent's queue pass finishes, waiting agents are retried oldest
+  first. If an earlier agent's retry is refused, the next one gets the slot. A
+  slot that frees during a pass triggers another pass straight away; a
+  30-second re-check covers terminal paths that do not run a queue pass.
 - An agent leaves the waiting list only when its retry claims a run, or when it
   has nothing queued or is no longer invokable. If the retry is refused (host
   memory guard, per-agent limit, scheduling suppressed) or throws, the agent
-  keeps waiting and is retried on the next freed slot or re-check.
+  keeps its place and is retried on the next freed slot or re-check. An agent
+  that claimed some runs but still has more queued goes to the back of the
+  line.
 - An info log line is written the first time an agent starts waiting.
 
 Limitations:

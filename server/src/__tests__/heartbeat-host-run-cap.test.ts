@@ -105,6 +105,13 @@ describePostgres("heartbeat host-wide concurrent run cap", () => {
     return { agentId, issueId };
   }
 
+  async function seedIssue(company: Awaited<ReturnType<typeof seedCompany>>, agentId: string) {
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: company.companyId, title: `Package ${company.nextIssue}`, status: "todo",
+      assigneeAgentId: agentId, responsibleUserId: company.userId, issueNumber: company.nextIssue++ });
+    return { agentId, issueId };
+  }
+
   async function wake(f: { agentId: string; issueId: string }) {
     const run = await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_assigned",
       payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
@@ -173,6 +180,45 @@ describePostgres("heartbeat host-wide concurrent run cap", () => {
     await awaitStarted(runB);
     expect(await status(runA)).toBe("failed");
   }, 60_000);
+
+  it("gives a freed slot to agents already waiting before a busy agent's backlog", async () => {
+    vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
+    const company = await seedCompany();
+    const [busy, waiting, late] = [await seedAgent(company), await seedAgent(company), await seedAgent(company)];
+    const backlog = [await seedIssue(company, busy.agentId), await seedIssue(company, busy.agentId)];
+    const first = await wake(busy);
+    await awaitStarted(first);
+    const runWaiting = await wake(waiting);
+    await expectStillQueued(runWaiting, waiting.agentId);
+    const busyQueued = [];
+    for (const f of backlog) busyQueued.push(await wake(f));
+    expect(hostRunCapBlockedAgentIds()).toEqual([waiting.agentId, busy.agentId]);
+
+    finish(first, SUCCESS);
+    await awaitStarted(runWaiting);
+    for (const runId of busyQueued) {
+      expect(await status(runId)).toBe("queued");
+      expect(started.has(runId)).toBe(false);
+    }
+    expect(hostRunCapBlockedAgentIds()).toEqual([busy.agentId]);
+
+    // A fresh wake does not jump ahead of the busy agent, which is now waiting.
+    const runLate = await wake(late);
+    await expectStillQueued(runLate, late.agentId);
+    expect(hostRunCapBlockedAgentIds()).toEqual([busy.agentId, late.agentId]);
+
+    finish(runWaiting, SUCCESS);
+    await waitFor(() => busyQueued.some(runId => started.has(runId)), "the busy agent's next run to start");
+    const second = busyQueued.find(runId => started.has(runId))!;
+    await awaitStarted(second);
+    expect(started.has(runLate)).toBe(false);
+
+    finish(second, SUCCESS);
+    await awaitStarted(runLate);
+    const third = busyQueued.find(runId => runId !== second)!;
+    expect(await status(third)).toBe("queued");
+    expect(hostRunCapBlockedAgentIds()).toEqual([busy.agentId]);
+  }, 120_000);
 
   it("keeps an agent waiting when a freed slot meets another start refusal", async () => {
     vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");

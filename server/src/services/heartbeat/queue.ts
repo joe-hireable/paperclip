@@ -158,10 +158,12 @@ import { assertHostMemoryHeadroom } from "./host-memory-guard.js";
 import {
   countRunningLocalRuns,
   hostRunCapKey,
+  hostRunCapHasEarlierWaiter,
   noteHostRunCapBlocked,
   readHostRunCapConfig,
   requestHostRunCapDrain,
   reserveHostRunSlots,
+  type HostRunCapConfig,
   type HostRunCapStartOutcome,
   type HostRunCapReservation,
 } from "./host-run-cap.js";
@@ -2107,9 +2109,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return (await startQueuedRunsForAgent(agentId)).runs;
   }
 
-  /** Start the agent's queued runs and say whether anything is left waiting (see HostRunCapStartOutcome). */
+  /**
+   * Start the agent's queued runs and say whether anything is left waiting (see
+   * HostRunCapStartOutcome). `fromHostCapDrain` marks a start made by the
+   * host-cap drain, which already picked this agent in waiting order.
+   */
   async function startQueuedRunsForAgent(
     agentId: string,
+    opts: { fromHostCapDrain?: boolean } = {},
   ): Promise<{ runs: Array<typeof heartbeatRuns.$inferSelect>; outcome: HostRunCapStartOutcome }> {
     if ((await getSchedulingSuppression()).suppressed) return { runs: [], outcome: "deferred" };
     const cutoff = await getWorktreeExecutionCutoff();
@@ -2240,15 +2247,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const hostCap = readHostRunCapConfig();
       const hostCapKey = hostCap ? hostRunCapKey(hostCap, agent) : null;
       if (hostCap && hostCapKey) {
-        const count = () => countRunningLocalRuns(db, hostCap);
+        const count = (config: HostRunCapConfig) => countRunningLocalRuns(db, config);
+        const start = async () => (await startQueuedRunsForAgent(agentId, { fromHostCapDrain: true })).outcome;
+        if (!opts.fromHostCapDrain && hostRunCapHasEarlierWaiter(hostCap, agentId, hostCapKey)) {
+          // Agents already waiting get freed slots first; the drain reaches this one in turn.
+          noteHostRunCapBlocked(agentId, { key: hostCapKey, count, start });
+          return [];
+        }
         const wanted = Math.min(availableSlots, prioritizedRuns.length);
         hostReservation = await reserveHostRunSlots(hostCap, hostCapKey, wanted, count);
         if (hostReservation.granted < wanted) {
           // Runs beyond the granted slots keep waiting for a freed slot.
-          noteHostRunCapBlocked(agentId, {
-            key: hostCapKey, count, room: hostReservation.room,
-            start: async () => (await startQueuedRunsForAgent(agentId)).outcome,
-          });
+          noteHostRunCapBlocked(agentId, { key: hostCapKey, count, start, room: hostReservation.room });
         }
         if (hostReservation.granted <= 0) {
           hostReservation.release();
@@ -2316,9 +2326,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         // Run-finish paths promote only their own agent's queue. When the
         // host-wide cap holds other agents, let a freed slot reach them too.
-        const hostCapDrain = requestHostRunCapDrain();
-        activeWakeupPromises.add(hostCapDrain);
-        void hostCapDrain.finally(() => activeWakeupPromises.delete(hostCapDrain));
+        // The drain's own starts leave the next step to the drain.
+        const hostCapDrain = opts.fromHostCapDrain ? null : requestHostRunCapDrain();
+        if (hostCapDrain) {
+          activeWakeupPromises.add(hostCapDrain);
+          void hostCapDrain.finally(() => activeWakeupPromises.delete(hostCapDrain));
+        }
       }
     });
     return { runs, outcome: runs.length > 0 ? "claimed" : idle ? "idle" : "deferred" };

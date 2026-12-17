@@ -128,6 +128,8 @@ export function hostRunCapRoom(config: HostRunCapConfig, counts: HostRunCounts, 
   return room;
 }
 
+export type HostRunCountReader = (config: HostRunCapConfig) => Promise<HostRunCounts>;
+
 export interface HostRunCapReservation {
   granted: number;
   room: HostRunCapRoom;
@@ -143,10 +145,10 @@ export function reserveHostRunSlots(
   config: HostRunCapConfig,
   key: string,
   requested: number,
-  count: () => Promise<HostRunCounts>,
+  count: HostRunCountReader,
 ): Promise<HostRunCapReservation> {
   return withReservationLock(async () => {
-    const room = hostRunCapRoom(config, await count(), key);
+    const room = hostRunCapRoom(config, await count(config), key);
     const granted = Math.max(0, Math.min(requested, room.available));
     pending.total += granted;
     pending.byHarness.set(key, (pending.byHarness.get(key) ?? 0) + granted);
@@ -177,25 +179,55 @@ export type HostRunCapStartOutcome = "claimed" | "idle" | "deferred";
 
 interface BlockedAgent {
   key: string;
-  count: () => Promise<HostRunCounts>;
+  count: HostRunCountReader;
+  /** Must not request a drain itself: the drain that calls it decides what runs next. */
   start: () => Promise<HostRunCapStartOutcome>;
 }
 
-const blocked = new Map<string, BlockedAgent>();
+const blocked = new Map<string, BlockedAgent & { registrations: number }>();
 let draining: Promise<void> | null = null;
 let drainRequested = false;
 let recheckTimer: ReturnType<typeof setTimeout> | null = null;
+/** Drain passes in a row that started nothing; past this the re-check timer takes over. */
+const MAX_IDLE_DRAIN_PASSES = 5;
 
-/** Remember an agent whose queued work waits for a slot, so a freed slot starts it. */
-export function noteHostRunCapBlocked(agentId: string, entry: BlockedAgent & { room: HostRunCapRoom }) {
+/**
+ * Remember an agent whose queued work waits for a slot, so a freed slot starts
+ * it. An agent already waiting keeps its place in line. `room` is omitted when
+ * the agent yields to earlier waiters rather than finding the cap full.
+ */
+export function noteHostRunCapBlocked(agentId: string, entry: BlockedAgent & { room?: HostRunCapRoom }) {
   if (!blocked.has(agentId)) {
-    logger.info(
-      { agentId, harness: entry.key, limitedBy: entry.room.limitedBy, running: entry.room.running, limit: entry.room.limit },
-      "host-wide concurrent run cap reached; queued runs will wait for a free slot",
-    );
+    if (entry.room) {
+      logger.info(
+        { agentId, harness: entry.key, limitedBy: entry.room.limitedBy, running: entry.room.running, limit: entry.room.limit },
+        "host-wide concurrent run cap reached; queued runs will wait for a free slot",
+      );
+    } else {
+      logger.info({ agentId, harness: entry.key }, "queued runs wait behind agents already waiting for a host run slot");
+    }
   }
-  blocked.set(agentId, { key: entry.key, count: entry.count, start: entry.start });
+  const existing = blocked.get(agentId);
+  if (existing) {
+    Object.assign(existing, { key: entry.key, count: entry.count, start: entry.start });
+    existing.registrations += 1;
+  } else {
+    blocked.set(agentId, { key: entry.key, count: entry.count, start: entry.start, registrations: 0 });
+  }
   armRecheck();
+}
+
+/**
+ * Whether another agent was already waiting for a slot this agent's run would
+ * take. Starts outside the drain yield to such agents so a busy agent cannot
+ * keep reclaiming the slot its own run just freed.
+ */
+export function hostRunCapHasEarlierWaiter(config: HostRunCapConfig, agentId: string, key: string): boolean {
+  for (const [waitingId, entry] of blocked) {
+    if (waitingId === agentId) return false;
+    if (config.maxRuns !== null || (config.perHarness.has(key) && entry.key === key)) return true;
+  }
+  return false;
 }
 
 function armRecheck() {
@@ -209,47 +241,53 @@ function armRecheck() {
 }
 
 /**
- * One pass over waiting agents. An agent leaves the waiting list only when its
- * start claimed work or found nothing runnable, and only if the start did not
- * register it again. Each agent is tried at most once per drain cycle, so an
- * agent that stays deferred cannot keep the cycle spinning; the re-check timer
- * or the next freed slot retries it.
+ * One pass over waiting agents, oldest first. An agent leaves the waiting list
+ * only when its start claimed work or found nothing runnable; a deferred or
+ * failed start keeps its place. Each agent is tried at most once per pass.
  */
-async function drainOnce(attempted: Set<string>) {
+async function drainOnce(): Promise<boolean> {
   const config = readHostRunCapConfig();
   if (!config) {
     blocked.clear();
-    return;
+    return false;
   }
+  let progressed = false;
   for (const [agentId, entry] of [...blocked]) {
-    if (attempted.has(agentId) || blocked.get(agentId) !== entry) continue;
+    if (blocked.get(agentId) !== entry) continue;
     try {
-      if (hostRunCapRoom(config, await entry.count(), entry.key).available <= 0) continue;
-      attempted.add(agentId);
+      if (hostRunCapRoom(config, await entry.count(config), entry.key).available <= 0) continue;
+      const registrations = entry.registrations;
       const outcome = await entry.start();
-      if (outcome !== "deferred" && blocked.get(agentId) === entry) blocked.delete(agentId);
+      if (outcome === "deferred" || blocked.get(agentId) !== entry) continue;
+      progressed = true;
+      blocked.delete(agentId);
+      // Still has work beyond the slots it got: wait again behind everyone else.
+      if (entry.registrations !== registrations) blocked.set(agentId, entry);
     } catch (err) {
       logger.warn({ err, agentId }, "failed to start queued work after a host run slot freed; it stays queued");
     }
   }
+  return progressed;
 }
 
 /**
  * Start agents that were waiting for a slot. Never awaited by the code that
- * frees a slot; concurrent requests coalesce into one more pass.
+ * frees a slot. A request that arrives during a pass (a slot freed, or a new
+ * waiter) runs one more full pass; requests coalesce. Returns null when no
+ * agent is waiting.
  */
-export function requestHostRunCapDrain(): Promise<void> {
-  if (blocked.size === 0) return Promise.resolve();
+export function requestHostRunCapDrain(): Promise<void> | null {
+  if (blocked.size === 0) return null;
   if (draining) {
     drainRequested = true;
     return draining;
   }
   draining = (async () => {
-    const attempted = new Set<string>();
+    let idlePasses = 0;
     do {
       drainRequested = false;
-      await drainOnce(attempted);
-    } while (drainRequested && [...blocked.keys()].some((agentId) => !attempted.has(agentId)));
+      idlePasses = (await drainOnce()) ? 0 : idlePasses + 1;
+    } while (drainRequested && blocked.size > 0 && idlePasses < MAX_IDLE_DRAIN_PASSES);
   })().finally(() => {
     draining = null;
     armRecheck();

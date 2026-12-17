@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   HOST_RUN_CAP_RECHECK_MS,
   hostRunCapBlockedAgentIds,
+  hostRunCapHasEarlierWaiter,
   hostRunCapKey,
   noteHostRunCapBlocked,
   readHostRunCapConfig,
@@ -149,16 +150,28 @@ describe("requestHostRunCapDrain", () => {
 
   const freeRoom = { available: 0, limitedBy: "instance" as const, running: 1, limit: 1 };
 
+  it("is a no-op when nobody is waiting", () => {
+    vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
+    expect(requestHostRunCapDrain()).toBeNull();
+  });
+
+  it("counts with the configuration current at drain time", async () => {
+    vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
+    const count = vi.fn(async (_config: HostRunCapConfig) => counts(1));
+    const start = vi.fn(async () => "claimed" as const);
+    noteHostRunCapBlocked("agent-j", { key: "codex_local", count, start, room: freeRoom });
+    vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "2");
+    await requestHostRunCapDrain();
+    expect(count).toHaveBeenCalledWith(expect.objectContaining({ maxRuns: 2 }));
+    expect(start).toHaveBeenCalledOnce();
+  });
+
   it("keeps an agent waiting when its start is refused, and retries it on the re-check timer", async () => {
     vi.useFakeTimers();
     try {
       vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
       const outcomes: Array<"deferred" | "claimed"> = ["deferred", "claimed"];
-      const start = vi.fn(async () => {
-        // A start triggers another drain request from its own queue pass.
-        void requestHostRunCapDrain();
-        return outcomes.shift()!;
-      });
+      const start = vi.fn(async () => outcomes.shift()!);
       noteHostRunCapBlocked("agent-f", { key: "codex_local", count: async () => counts(0), start, room: freeRoom });
       await requestHostRunCapDrain();
       expect(start).toHaveBeenCalledOnce();
@@ -192,6 +205,48 @@ describe("requestHostRunCapDrain", () => {
     }
   });
 
+  it("runs another pass at once when a slot frees during a pass", async () => {
+    vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
+    const outcomes: Array<"deferred" | "claimed"> = ["deferred", "claimed"];
+    const start = vi.fn(async () => {
+      // Another agent's run finishes while this start is refused.
+      if (outcomes.length === 2) void requestHostRunCapDrain();
+      return outcomes.shift()!;
+    });
+    noteHostRunCapBlocked("agent-k", { key: "codex_local", count: async () => counts(0), start, room: freeRoom });
+    await requestHostRunCapDrain();
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(hostRunCapBlockedAgentIds()).toEqual([]);
+  });
+
+  it("stops repeating passes that start nothing", async () => {
+    vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
+    const start = vi.fn(async () => {
+      void requestHostRunCapDrain();
+      return "deferred" as const;
+    });
+    noteHostRunCapBlocked("agent-l", { key: "codex_local", count: async () => counts(0), start, room: freeRoom });
+    await requestHostRunCapDrain();
+    expect(start).toHaveBeenCalledTimes(5);
+    expect(hostRunCapBlockedAgentIds()).toEqual(["agent-l"]);
+  });
+
+  it("tries waiting agents oldest first and falls back when an earlier one defers", async () => {
+    vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
+    let running = 0;
+    const order: string[] = [];
+    const refused = vi.fn(async () => { order.push("first"); return "deferred" as const; });
+    const accepted = vi.fn(async () => { order.push("second"); running = 1; return "claimed" as const; });
+    const later = vi.fn(async () => { order.push("third"); return "claimed" as const; });
+    const count = async () => counts(running);
+    noteHostRunCapBlocked("agent-m", { key: "codex_local", count, start: refused, room: freeRoom });
+    noteHostRunCapBlocked("agent-n", { key: "codex_local", count, start: accepted, room: freeRoom });
+    noteHostRunCapBlocked("agent-o", { key: "codex_local", count, start: later, room: freeRoom });
+    await requestHostRunCapDrain();
+    expect(order).toEqual(["first", "second"]);
+    expect(hostRunCapBlockedAgentIds()).toEqual(["agent-m", "agent-o"]);
+  });
+
   it("stops waiting for an agent with nothing runnable", async () => {
     vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
     const start = vi.fn(async () => "idle" as const);
@@ -201,18 +256,46 @@ describe("requestHostRunCapDrain", () => {
     expect(hostRunCapBlockedAgentIds()).toEqual([]);
   });
 
-  it("keeps an agent that registered again while starting (partial grant)", async () => {
+  it("moves an agent that got some of its slots behind the other waiters", async () => {
     vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
-    const count = async () => counts(0);
+    let running = 0;
+    const count = async () => counts(running);
     const again = vi.fn(async () => "claimed" as const);
     const start = vi.fn(async () => {
-      noteHostRunCapBlocked("agent-i", { key: "codex_local", count: async () => counts(1), start: again, room: freeRoom });
+      running = 1;
+      noteHostRunCapBlocked("agent-i", { key: "codex_local", count, start: again, room: freeRoom });
       return "claimed" as const;
     });
+    const other = vi.fn(async () => "claimed" as const);
     noteHostRunCapBlocked("agent-i", { key: "codex_local", count, start, room: freeRoom });
+    noteHostRunCapBlocked("agent-p", { key: "codex_local", count, start: other, room: freeRoom });
     await requestHostRunCapDrain();
     expect(start).toHaveBeenCalledOnce();
     expect(again).not.toHaveBeenCalled();
-    expect(hostRunCapBlockedAgentIds()).toEqual(["agent-i"]);
+    expect(hostRunCapBlockedAgentIds()).toEqual(["agent-p", "agent-i"]);
+  });
+});
+
+describe("hostRunCapHasEarlierWaiter", () => {
+  const fullRoom = { available: 0, limitedBy: "instance" as const, running: 1, limit: 1 };
+  const entry = (key: string) => ({ key, count: async () => counts(0), start: async () => "claimed" as const, room: fullRoom });
+
+  it("yields to any earlier waiter under an instance cap, and never to later ones", () => {
+    noteHostRunCapBlocked("waiting", entry("claude_local"));
+    expect(hostRunCapHasEarlierWaiter(cap(1), "fresh", "codex_local")).toBe(true);
+    expect(hostRunCapHasEarlierWaiter(cap(1), "waiting", "claude_local")).toBe(false);
+    noteHostRunCapBlocked("fresh", entry("codex_local"));
+    expect(hostRunCapHasEarlierWaiter(cap(1), "fresh", "codex_local")).toBe(true);
+  });
+
+  it("under harness sub-caps only, yields only to waiters on the same capped harness", () => {
+    noteHostRunCapBlocked("waiting", entry("claude_local"));
+    expect(hostRunCapHasEarlierWaiter(cap(null, { claude_local: 1 }), "fresh", "codex_local")).toBe(false);
+    expect(hostRunCapHasEarlierWaiter(cap(null, { claude_local: 1 }), "fresh", "claude_local")).toBe(true);
+    expect(hostRunCapHasEarlierWaiter(cap(null, { codex_local: 1 }), "fresh", "claude_local")).toBe(false);
+  });
+
+  it("is false with nobody waiting", () => {
+    expect(hostRunCapHasEarlierWaiter(cap(1), "fresh", "codex_local")).toBe(false);
   });
 });
