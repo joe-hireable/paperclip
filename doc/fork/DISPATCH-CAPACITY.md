@@ -53,3 +53,41 @@ Account grouping:
   login are gated separately.
 - Agents whose harness has no reported windows (anything other than Claude and
   Codex harnesses today) are never held.
+
+## Host-wide concurrent run cap
+
+Per-agent `maxConcurrentRuns` limits one agent. The host cap limits how many
+local harness runs this server process has in `running` at once, across every
+agent and company, so a burst of assignments cannot start more CLI processes
+than the machine can hold.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS` | unset (unlimited) | Maximum concurrently running local runs on this instance. |
+| `PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS_BY_ADAPTER` | unset | Optional per-harness sub-caps, e.g. `codex_local=2,claude_local=1`. Keys are harness types, so a Paperclip runner agent on the Codex harness counts as `codex_local`. Works with or without the instance cap. |
+| `PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS_ADAPTERS` | unset | Optional comma-separated adapter or harness types that count toward the cap. When unset, every adapter except the remote ones (`http`, `cursor_cloud`, `hermes_gateway`, `openclaw_gateway`) counts. |
+
+Behaviour:
+
+- The cap is enforced where queued runs are claimed (`startNextQueuedRunForAgent`).
+  Runs over the cap stay `queued`; nothing is cancelled or rescheduled, and
+  per-agent ordering and limits are unchanged.
+- Occupied slots are counted from `heartbeat_runs.status = 'running'`, so a slot
+  frees on every path that moves a run out of `running`: success, failure,
+  adapter error, timeout, cancel, and orphaned-run recovery after a restart.
+  A run left `running` by a crashed process keeps its slot until recovery
+  settles it.
+- Claims are serialized in-process with a reservation for rows that are about
+  to commit, so two agents cannot both take the last slot.
+- When any agent's queue pass finishes, agents that were waiting for a slot are
+  retried in the order they started waiting. A 30-second re-check covers
+  terminal paths that do not run a queue pass.
+- An info log line is written the first time an agent starts waiting.
+
+Limitations:
+
+- The cap is per server process. Two Paperclip processes on one host each
+  enforce their own cap (this matches the existing in-process per-agent start
+  lock).
+- Runs that are already `running` when the cap is lowered are not stopped; new
+  work waits until the count drops below the new limit.

@@ -155,6 +155,15 @@ import {
 } from "../issue-rewake-throttle.js";
 import { logActivity } from "../activity-log.js";
 import { assertHostMemoryHeadroom } from "./host-memory-guard.js";
+import {
+  countRunningLocalRuns,
+  hostRunCapKey,
+  noteHostRunCapBlocked,
+  readHostRunCapConfig,
+  requestHostRunCapDrain,
+  reserveHostRunSlots,
+  type HostRunCapReservation,
+} from "./host-run-cap.js";
 import { logSkippedWakeActivity } from "./skipped-wake-activity.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../issue-dependency-wakeups.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
@@ -2210,25 +2219,48 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return left.createdAt.getTime() - right.createdAt.getTime();
       });
 
+      let claimSlots = availableSlots;
+      let hostReservation: HostRunCapReservation | null = null;
+      const hostCap = readHostRunCapConfig();
+      const hostCapKey = hostCap ? hostRunCapKey(hostCap, agent) : null;
+      if (hostCap && hostCapKey) {
+        const count = () => countRunningLocalRuns(db, hostCap);
+        hostReservation = await reserveHostRunSlots(hostCap, hostCapKey, Math.min(availableSlots, prioritizedRuns.length), count);
+        if (hostReservation.granted <= 0) {
+          hostReservation.release();
+          noteHostRunCapBlocked(agentId, {
+            key: hostCapKey, count, room: hostReservation.room,
+            start: () => startNextQueuedRunForAgent(agentId),
+          });
+          return [];
+        }
+        claimSlots = hostReservation.granted;
+      }
+
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      for (const queuedRun of prioritizedRuns) {
-        if (claimedRuns.length >= availableSlots) break;
-        let claimed: typeof heartbeatRuns.$inferSelect | null;
-        try {
-          claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations);
-        } catch (err) {
-          if (isPermanentClaimRejection(err)) {
-            rejectedClaims.push({ run: queuedRun, err });
+      try {
+        for (const queuedRun of prioritizedRuns) {
+          if (claimedRuns.length >= claimSlots) break;
+          let claimed: typeof heartbeatRuns.$inferSelect | null;
+          try {
+            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations);
+          } catch (err) {
+            if (isPermanentClaimRejection(err)) {
+              rejectedClaims.push({ run: queuedRun, err });
+              continue;
+            }
+            if (!isDeferrableClaimRejection(err)) throw err;
+            logger.warn(
+              { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
+              "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
+            );
             continue;
           }
-          if (!isDeferrableClaimRejection(err)) throw err;
-          logger.warn(
-            { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
-            "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
-          );
-          continue;
+          if (claimed) claimedRuns.push(claimed);
         }
-        if (claimed) claimedRuns.push(claimed);
+      } finally {
+        // Claimed rows are committed as `running` here, so the database count covers them.
+        hostReservation?.release();
       }
       if (claimedRuns.length === 0) return [];
 
@@ -2262,6 +2294,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await cancel().catch((err) => logger.warn({ err, agentId },
             "queued heartbeat run refused by a pause hold could not be cancelled; the next claim retries it"));
         }
+        // Run-finish paths promote only their own agent's queue. When the
+        // host-wide cap holds other agents, let a freed slot reach them too.
+        const hostCapDrain = requestHostRunCapDrain();
+        activeWakeupPromises.add(hostCapDrain);
+        void hostCapDrain.finally(() => activeWakeupPromises.delete(hostCapDrain));
       }
     });
   }
