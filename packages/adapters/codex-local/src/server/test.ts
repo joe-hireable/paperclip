@@ -437,6 +437,10 @@ export async function testEnvironment(
         hint: "Use the `codex` CLI command to run the automatic login and installation probe.",
       });
     } else {
+      // The probe keeps the configured model but always uses the standard
+      // service tier, so one hello does not spend Fast-mode credits. Fast mode
+      // diagnostics still describe what real runs will do.
+      const configuredExecArgs = buildCodexExecArgs(config, { skipGitRepoCheck: targetIsSandbox });
       const execArgs = buildCodexExecArgs(
         { ...config, fastMode: false },
         { skipGitRepoCheck: targetIsSandbox },
@@ -451,12 +455,18 @@ export async function testEnvironment(
         "-c", "project_doc_max_bytes=0",
         ...(args.includes("--ephemeral") ? [] : ["--ephemeral"]),
       );
-      if (execArgs.fastModeIgnoredReason) {
+      if (configuredExecArgs.fastModeIgnoredReason) {
         checks.push({
           code: "codex_fast_mode_unsupported_model",
           level: "warn",
-          message: execArgs.fastModeIgnoredReason,
-          hint: "Switch the agent model to GPT-5.4 or enter a manual model ID to enable Codex Fast mode.",
+          message: configuredExecArgs.fastModeIgnoredReason,
+          hint: "Switch the agent model to one that supports Codex Fast mode (for example gpt-6-sol or gpt-5.5) or enter a manual model ID.",
+        });
+      } else if (configuredExecArgs.fastModeApplied) {
+        checks.push({
+          code: "codex_hello_probe_standard_tier",
+          level: "info",
+          message: "The hello probe uses the standard service tier; runs use Codex Fast mode.",
         });
       }
       if (targetIsSandbox) {

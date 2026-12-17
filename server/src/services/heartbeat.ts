@@ -40,6 +40,7 @@ import { readRecoverableRunLog } from "./native-runtime/native-run-log-recovery.
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
+import { collectIssueBatchOutcome, recordIssueBatchOutcome, type IssueBatchSnapshot } from "./heartbeat/issue-batch.js";
 import { selectHeartbeatEnvironment } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace } from "./heartbeat/workspace-preparation.js";
@@ -1441,6 +1442,24 @@ export function heartbeatService(
     return runLifecycle.appendRunEvent(...args);
   }
 
+  async function recordHeartbeatIssueBatchOutcome(
+    run: typeof heartbeatRuns.$inferSelect,
+    companyId: string,
+    snapshot: IssueBatchSnapshot,
+  ) {
+    try {
+      const outcome = await collectIssueBatchOutcome(db, { companyId, runId: run.id, snapshot });
+      await recordIssueBatchOutcome(db, { companyId, runId: run.id }, snapshot, outcome);
+      await appendRunEvent(run, {
+        eventType: "issue_batch", stream: "system", level: "info",
+        message: "Recorded batched child issue outcomes",
+        payload: { parentIssueId: snapshot.parentIssueId, children: outcome },
+      });
+    } catch (err) {
+      logger.warn({ err, runId: run.id }, "failed to record batched child issue outcomes");
+    }
+  }
+
   function escalatePlanApprovalResumeFailureNeedsAttention(...args: Parameters<typeof runLifecycle.escalatePlanApprovalResumeFailureNeedsAttention>) {
     return runLifecycle.escalatePlanApprovalResumeFailureNeedsAttention(...args);
   }
@@ -2711,12 +2730,20 @@ export function heartbeatService(
       }).where(eq(heartbeatRuns.id, run.id));
       const {
         continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
+        issueBatch,
       } = await timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
         run, agent,
         task: { issueRef, issueContext, context, taskSession },
         policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
         services: { issuesSvc, getPinnedSkillTestContext },
       }));
+      if (issueBatch) {
+        await appendRunEvent(run, {
+          eventType: "issue_batch", stream: "system", level: "info",
+          message: `Batched ${issueBatch.children.length} child issue(s) into this run`,
+          payload: { parentIssueId: issueBatch.parentIssueId, label: issueBatch.label, children: issueBatch.children, omittedCount: issueBatch.omittedCount },
+        }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the batched child issues event"));
+      }
       const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
         agentConfig: config,
         projectPolicy: projectExecutionWorkspacePolicy,
@@ -3698,6 +3725,7 @@ export function heartbeatService(
           onProviderTraceFinalized: () => { providerTraceFinalized = true; },
           issueContext, onLog,
         }));
+        if (issueBatch) await recordHeartbeatIssueBatchOutcome(run, agent.companyId, issueBatch);
       } catch (err) {
         await persistUsageCaptureFailure?.();
         if (err instanceof NativeStartupCleanupPendingError) {

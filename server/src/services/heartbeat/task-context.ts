@@ -3,6 +3,7 @@ import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
+import { logger } from "../../middleware/logger.js";
 import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
@@ -17,6 +18,9 @@ import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import { liveVoiceExecutionGuidance } from "../voice/voice-execution-guidance.js";
 import { buildPaperclipWakePayload, ConfigurationIncompleteFailure, readHeartbeatWakeComments, PAPERCLIP_WAKE_PAYLOAD_KEY, type createHeartbeatRunPreparation } from "./run-preparation.js";
 import { buildPaperclipTaskMarkdown } from "./task-markdown.js";
+import {
+  ISSUE_BATCH_CONTEXT_KEY, issueBatchMarkdown, issueBatchSnapshot, loadIssueBatch, readIssueBatchConfig, readIssueBatchSnapshot,
+} from "./issue-batch.js";
 import { deriveCommentId, extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { workspacePreferenceService } from "../workspace-preferences.js";
 
@@ -321,17 +325,50 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     taskPlan,
     includeWakeComments: false,
   }) + chatCompletionInstruction(context);
-  const taskMarkdownCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
+  let taskMarkdownCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
     includeDescription: false,
   }) + chatCompletionInstruction(context);
-  const taskMarkdownAssignmentCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
+  let taskMarkdownAssignmentCompact = assignmentPrefix + buildPaperclipTaskMarkdown({
     ...taskMarkdownInput,
     taskPlan,
     includeDescription: false,
     includeWakeComments: false,
   }) + chatCompletionInstruction(context);
+  const issueBatchConfig = readIssueBatchConfig();
+  const savedIssueBatch = readIssueBatchSnapshot(context);
+  const issueBatch = issueBatchConfig && issueRef && !isConversation(issueContext) && !isSkillTest
+    ? await loadIssueBatch(db, {
+        companyId: agent.companyId,
+        agentId: agent.id,
+        parentIssueId: issueRef.id,
+        config: issueBatchConfig,
+        exposeLowTrustRaw,
+        // A recovered run keeps the children it was admitted with.
+        savedChildIds: input.policy.recovering
+          ? savedIssueBatch?.parentIssueId === issueRef.id ? savedIssueBatch.children.map((child) => child.id) : []
+          : null,
+      }).catch((err) => {
+        logger.warn(
+          { err, runId: run.id, issueId: issueRef.id },
+          "failed to load batched child issues; running the parent issue on its own",
+        );
+        return null;
+      })
+    : null;
+  if (issueBatch) {
+    if (input.policy.recovering && savedIssueBatch) issueBatch.omittedCount = savedIssueBatch.omittedCount;
+    const fullBatch = issueBatchMarkdown(issueBatch, { includeDescriptions: true });
+    const compactBatch = issueBatchMarkdown(issueBatch, { includeDescriptions: false });
+    taskMarkdown += fullBatch;
+    taskMarkdownAssignment += fullBatch;
+    taskMarkdownCompact += compactBatch;
+    taskMarkdownAssignmentCompact += compactBatch;
+    context[ISSUE_BATCH_CONTEXT_KEY] = issueBatchSnapshot(issueBatch);
+  } else {
+    delete context[ISSUE_BATCH_CONTEXT_KEY];
+  }
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,
@@ -381,8 +418,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       paperclipTaskMarkdownCompact: context.paperclipTaskMarkdownCompact,
       paperclipTaskMarkdownAssignment: context.paperclipTaskMarkdownAssignment,
       paperclipTaskMarkdownAssignmentCompact: context.paperclipTaskMarkdownAssignmentCompact,
+      paperclipIssueBatch: context[ISSUE_BATCH_CONTEXT_KEY],
     });
     context.paperclipIssue = redactedWakeContext.paperclipIssue;
+    if (redactedWakeContext.paperclipIssueBatch) context[ISSUE_BATCH_CONTEXT_KEY] = redactedWakeContext.paperclipIssueBatch;
     if (redactedWakeContext.paperclipCase) context.paperclipCase = redactedWakeContext.paperclipCase;
     context.paperclipTaskCommunicationGuidance = redactedWakeContext.paperclipTaskCommunicationGuidance;
     if (redactedWakeContext.paperclipWakeComment) {
@@ -436,5 +475,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const pinnedSkillTest = pinnedSkillTestContext
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
-  return { continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest };
+  return {
+    continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
+    issueBatch: issueBatch ? readIssueBatchSnapshot(context) : null,
+  };
 }

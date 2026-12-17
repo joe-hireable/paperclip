@@ -155,6 +155,18 @@ import {
 } from "../issue-rewake-throttle.js";
 import { logActivity } from "../activity-log.js";
 import { assertHostMemoryHeadroom } from "./host-memory-guard.js";
+import {
+  countRunningLocalRuns,
+  hostRunCapKey,
+  hostRunCapHasEarlierWaiter,
+  noteHostRunCapBlocked,
+  readHostRunCapConfig,
+  requestHostRunCapDrain,
+  reserveHostRunSlots,
+  type HostRunCapConfig,
+  type HostRunCapStartOutcome,
+  type HostRunCapReservation,
+} from "./host-run-cap.js";
 import { logSkippedWakeActivity } from "./skipped-wake-activity.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../issue-dependency-wakeups.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
@@ -2094,7 +2106,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function startNextQueuedRunForAgent(agentId: string) {
-    if ((await getSchedulingSuppression()).suppressed) return [];
+    return (await startQueuedRunsForAgent(agentId)).runs;
+  }
+
+  /**
+   * Start the agent's queued runs and say whether anything is left waiting (see
+   * HostRunCapStartOutcome). `fromHostCapDrain` marks a start made by the
+   * host-cap drain, which already picked this agent in waiting order.
+   */
+  async function startQueuedRunsForAgent(
+    agentId: string,
+    opts: { fromHostCapDrain?: boolean } = {},
+  ): Promise<{ runs: Array<typeof heartbeatRuns.$inferSelect>; outcome: HostRunCapStartOutcome }> {
+    if ((await getSchedulingSuppression()).suppressed) return { runs: [], outcome: "deferred" };
     const cutoff = await getWorktreeExecutionCutoff();
     // Cancelled after the start lock is released: cancelRunInternal promotes the
     // agent's next queued run, which takes this same lock.
@@ -2102,15 +2126,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const deferredPostCommitEffects: WakeQueuePostCommitEffect[] = [];
     const deferredCancellations: Array<() => Promise<void>> = [];
     let cancellationReason: string | undefined;
+    let idle = false;
 
-    return withAgentStartLock(agentId, async () => {
+    const runs = await withAgentStartLock(agentId, async () => {
       const agent = await getAgent(agentId);
-      if (!agent) return [];
+      if (!agent) {
+        idle = true;
+        return [];
+      }
       const invokability = await getAgentInvokability(agent);
       if (!invokability.invokable) {
         if (shouldCancelRunsForNonInvokableAgent(invokability)) {
           cancellationReason = `Cancelled because the agent is not invokable: ${invokability.reason}`;
         }
+        idle = true;
         return [];
       }
       const policy = parseHeartbeatPolicy(agent);
@@ -2134,7 +2163,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ),
         )
         .orderBy(asc(heartbeatRuns.createdAt));
-      if (queuedRuns.length === 0) return [];
+      if (queuedRuns.length === 0) {
+        idle = true;
+        return [];
+      }
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
 
       const dependencyReadiness = await listQueuedRunDependencyReadiness(
@@ -2210,25 +2242,55 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return left.createdAt.getTime() - right.createdAt.getTime();
       });
 
+      let claimSlots = availableSlots;
+      let hostReservation: HostRunCapReservation | null = null;
+      const hostCap = readHostRunCapConfig();
+      const hostCapKey = hostCap ? hostRunCapKey(hostCap, agent) : null;
+      if (hostCap && hostCapKey) {
+        const count = (config: HostRunCapConfig) => countRunningLocalRuns(db, config);
+        const start = async () => (await startQueuedRunsForAgent(agentId, { fromHostCapDrain: true })).outcome;
+        if (!opts.fromHostCapDrain && hostRunCapHasEarlierWaiter(hostCap, agentId, hostCapKey)) {
+          // Agents already waiting get freed slots first; the drain reaches this one in turn.
+          noteHostRunCapBlocked(agentId, { key: hostCapKey, count, start });
+          return [];
+        }
+        const wanted = Math.min(availableSlots, prioritizedRuns.length);
+        hostReservation = await reserveHostRunSlots(hostCap, hostCapKey, wanted, count);
+        if (hostReservation.granted < wanted) {
+          // Runs beyond the granted slots keep waiting for a freed slot.
+          noteHostRunCapBlocked(agentId, { key: hostCapKey, count, start, room: hostReservation.room });
+        }
+        if (hostReservation.granted <= 0) {
+          hostReservation.release();
+          return [];
+        }
+        claimSlots = hostReservation.granted;
+      }
+
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      for (const queuedRun of prioritizedRuns) {
-        if (claimedRuns.length >= availableSlots) break;
-        let claimed: typeof heartbeatRuns.$inferSelect | null;
-        try {
-          claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations);
-        } catch (err) {
-          if (isPermanentClaimRejection(err)) {
-            rejectedClaims.push({ run: queuedRun, err });
+      try {
+        for (const queuedRun of prioritizedRuns) {
+          if (claimedRuns.length >= claimSlots) break;
+          let claimed: typeof heartbeatRuns.$inferSelect | null;
+          try {
+            claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations);
+          } catch (err) {
+            if (isPermanentClaimRejection(err)) {
+              rejectedClaims.push({ run: queuedRun, err });
+              continue;
+            }
+            if (!isDeferrableClaimRejection(err)) throw err;
+            logger.warn(
+              { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
+              "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
+            );
             continue;
           }
-          if (!isDeferrableClaimRejection(err)) throw err;
-          logger.warn(
-            { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
-            "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
-          );
-          continue;
+          if (claimed) claimedRuns.push(claimed);
         }
-        if (claimed) claimedRuns.push(claimed);
+      } finally {
+        // Claimed rows are committed as `running` here, so the database count covers them.
+        hostReservation?.release();
       }
       if (claimedRuns.length === 0) return [];
 
@@ -2262,8 +2324,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           await cancel().catch((err) => logger.warn({ err, agentId },
             "queued heartbeat run refused by a pause hold could not be cancelled; the next claim retries it"));
         }
+        // Run-finish paths promote only their own agent's queue. When the
+        // host-wide cap holds other agents, let a freed slot reach them too.
+        // The drain's own starts leave the next step to the drain.
+        const hostCapDrain = opts.fromHostCapDrain ? null : requestHostRunCapDrain();
+        if (hostCapDrain) {
+          activeWakeupPromises.add(hostCapDrain);
+          void hostCapDrain.finally(() => activeWakeupPromises.delete(hostCapDrain));
+        }
       }
     });
+    return { runs, outcome: runs.length > 0 ? "claimed" : idle ? "idle" : "deferred" };
   }
 
   // Public wakeup entry point. Callers dispatch it fire-and-forget, so register
