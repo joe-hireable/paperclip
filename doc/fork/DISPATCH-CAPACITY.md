@@ -91,3 +91,57 @@ Limitations:
   lock).
 - Runs that are already `running` when the cap is lowered are not stopped; new
   work waits until the count drops below the new limit.
+
+## Parent-issue batching
+
+Lets one agent run work through several small, related issues. Mark a parent
+issue with the configured label; when its assignee runs on the parent, the
+run also receives the parent's open child issues as work packages.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PAPERCLIP_ISSUE_BATCH_LABEL` | unset (off) | Label name (case-insensitive) that marks a parent issue as a batch. |
+| `PAPERCLIP_ISSUE_BATCH_MAX_CHILDREN` | `20` (max `100`) | Children included per run; the rest wait for a later run on the parent. |
+| `PAPERCLIP_ISSUE_BATCH_MAX_DESCRIPTION_CHARS` | `4000` | Child descriptions longer than this are truncated in the prompt (the agent is told to read the child issue for the rest). |
+
+Which children are included:
+
+- Direct children of the parent in the same company (not grandchildren), not
+  hidden.
+- Status `todo` or `in_progress`. Backlog, review, blocked, done, and
+  cancelled children are left alone.
+- Unassigned, or assigned to the agent running the parent. Children assigned
+  to another agent or to a person are left to them.
+- Ordered by issue number.
+
+Leave batched children unassigned. A child assigned to the agent still gets
+its own assignment wake and its own run, which defeats the batch.
+
+What the run receives:
+
+- The parent's task prompt gains a "Batched work packages" section with each
+  child's id, identifier, title, status, priority, and (in full prompt
+  variants) description. Compact resume prompts list the children without
+  descriptions. Child text goes through the same secret redaction as the
+  parent, and quarantined low-trust bodies are withheld unless the agent runs
+  under the low-trust review preset.
+- The agent is told to comment on and update each child through the normal
+  issue API. Agents already have standard-trust write access to visible issues
+  in their company, so no new permission is involved.
+- `contextSnapshot.paperclipIssueBatch` records which children were included
+  (ids and headline fields only). A recovered run keeps that set.
+
+Recording:
+
+- An `issue_batch` run event lists the included children when the run starts.
+- When the adapter finishes, a second `issue_batch` event and
+  `resultJson.issueBatch` record each child's status before and after and how
+  many comments the run posted on it. This is best effort: it is skipped if the
+  run ends by an exception before completion, and a failure to record it never
+  fails the run.
+
+Limitations:
+
+- A label is the only trigger; there is no per-issue field or UI toggle.
+- Children are not checked out or locked by the parent run. Another agent can
+  still pick up an unassigned child concurrently.
