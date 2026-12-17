@@ -162,6 +162,7 @@ import {
   readHostRunCapConfig,
   requestHostRunCapDrain,
   reserveHostRunSlots,
+  type HostRunCapStartOutcome,
   type HostRunCapReservation,
 } from "./host-run-cap.js";
 import { logSkippedWakeActivity } from "./skipped-wake-activity.js";
@@ -2103,7 +2104,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function startNextQueuedRunForAgent(agentId: string) {
-    if ((await getSchedulingSuppression()).suppressed) return [];
+    return (await startQueuedRunsForAgent(agentId)).runs;
+  }
+
+  /** Start the agent's queued runs and say whether anything is left waiting (see HostRunCapStartOutcome). */
+  async function startQueuedRunsForAgent(
+    agentId: string,
+  ): Promise<{ runs: Array<typeof heartbeatRuns.$inferSelect>; outcome: HostRunCapStartOutcome }> {
+    if ((await getSchedulingSuppression()).suppressed) return { runs: [], outcome: "deferred" };
     const cutoff = await getWorktreeExecutionCutoff();
     // Cancelled after the start lock is released: cancelRunInternal promotes the
     // agent's next queued run, which takes this same lock.
@@ -2111,15 +2119,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const deferredPostCommitEffects: WakeQueuePostCommitEffect[] = [];
     const deferredCancellations: Array<() => Promise<void>> = [];
     let cancellationReason: string | undefined;
+    let idle = false;
 
-    return withAgentStartLock(agentId, async () => {
+    const runs = await withAgentStartLock(agentId, async () => {
       const agent = await getAgent(agentId);
-      if (!agent) return [];
+      if (!agent) {
+        idle = true;
+        return [];
+      }
       const invokability = await getAgentInvokability(agent);
       if (!invokability.invokable) {
         if (shouldCancelRunsForNonInvokableAgent(invokability)) {
           cancellationReason = `Cancelled because the agent is not invokable: ${invokability.reason}`;
         }
+        idle = true;
         return [];
       }
       const policy = parseHeartbeatPolicy(agent);
@@ -2143,7 +2156,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ),
         )
         .orderBy(asc(heartbeatRuns.createdAt));
-      if (queuedRuns.length === 0) return [];
+      if (queuedRuns.length === 0) {
+        idle = true;
+        return [];
+      }
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
 
       const dependencyReadiness = await listQueuedRunDependencyReadiness(
@@ -2225,13 +2241,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const hostCapKey = hostCap ? hostRunCapKey(hostCap, agent) : null;
       if (hostCap && hostCapKey) {
         const count = () => countRunningLocalRuns(db, hostCap);
-        hostReservation = await reserveHostRunSlots(hostCap, hostCapKey, Math.min(availableSlots, prioritizedRuns.length), count);
-        if (hostReservation.granted <= 0) {
-          hostReservation.release();
+        const wanted = Math.min(availableSlots, prioritizedRuns.length);
+        hostReservation = await reserveHostRunSlots(hostCap, hostCapKey, wanted, count);
+        if (hostReservation.granted < wanted) {
+          // Runs beyond the granted slots keep waiting for a freed slot.
           noteHostRunCapBlocked(agentId, {
             key: hostCapKey, count, room: hostReservation.room,
-            start: () => startNextQueuedRunForAgent(agentId),
+            start: async () => (await startQueuedRunsForAgent(agentId)).outcome,
           });
+        }
+        if (hostReservation.granted <= 0) {
+          hostReservation.release();
           return [];
         }
         claimSlots = hostReservation.granted;
@@ -2301,6 +2321,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         void hostCapDrain.finally(() => activeWakeupPromises.delete(hostCapDrain));
       }
     });
+    return { runs, outcome: runs.length > 0 ? "claimed" : idle ? "idle" : "deferred" };
   }
 
   // Public wakeup entry point. Callers dispatch it fire-and-forget, so register

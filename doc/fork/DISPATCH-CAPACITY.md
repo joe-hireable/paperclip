@@ -82,6 +82,10 @@ Behaviour:
 - When any agent's queue pass finishes, agents that were waiting for a slot are
   retried in the order they started waiting. A 30-second re-check covers
   terminal paths that do not run a queue pass.
+- An agent leaves the waiting list only when its retry claims a run, or when it
+  has nothing queued or is no longer invokable. If the retry is refused (host
+  memory guard, per-agent limit, scheduling suppressed) or throws, the agent
+  keeps waiting and is retried on the next freed slot or re-check.
 - An info log line is written the first time an agent starts waiting.
 
 Limitations:

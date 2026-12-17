@@ -8,7 +8,7 @@ import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRu
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { hostRunCapBlockedAgentIds, resetHostRunCapState } from "../services/heartbeat/host-run-cap.js";
+import { hostRunCapBlockedAgentIds, requestHostRunCapDrain, resetHostRunCapState } from "../services/heartbeat/host-run-cap.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -172,6 +172,30 @@ describePostgres("heartbeat host-wide concurrent run cap", () => {
     finish(runA, new Error("adapter crashed"));
     await awaitStarted(runB);
     expect(await status(runA)).toBe("failed");
+  }, 60_000);
+
+  it("keeps an agent waiting when a freed slot meets another start refusal", async () => {
+    vi.stubEnv("PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS", "1");
+    const company = await seedCompany();
+    const [a, b] = [await seedAgent(company), await seedAgent(company)];
+    const runA = await wake(a);
+    await awaitStarted(runA);
+    const runB = await wake(b);
+    await expectStillQueued(runB, b.agentId);
+
+    vi.stubEnv("PAPERCLIP_MIN_AVAILABLE_MEMORY_MB", String(Number.MAX_SAFE_INTEGER));
+    finish(runA, SUCCESS);
+    await awaitStatus(runA, "succeeded");
+    await heartbeat.drainActiveRunExecutions();
+    expect(await status(runB)).toBe("queued");
+    expect(started.has(runB)).toBe(false);
+    expect(hostRunCapBlockedAgentIds()).toContain(b.agentId);
+
+    vi.stubEnv("PAPERCLIP_MIN_AVAILABLE_MEMORY_MB", "");
+    // Stands in for the periodic re-check.
+    await requestHostRunCapDrain();
+    await awaitStarted(runB);
+    expect(hostRunCapBlockedAgentIds()).toEqual([]);
   }, 60_000);
 
   it("counts a run left running by a previous process until restart recovery settles it", async () => {

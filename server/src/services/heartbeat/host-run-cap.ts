@@ -166,10 +166,19 @@ export function reserveHostRunSlots(
   });
 }
 
+/**
+ * What a start attempt did. `claimed`: runs started. `idle`: the agent has
+ * nothing it can run (no queued work, not invokable, gone), so it stops
+ * waiting. `deferred`: work is still queued but was not started this time
+ * (memory guard, per-agent slots, scheduling suppression, cap race), so it
+ * keeps waiting.
+ */
+export type HostRunCapStartOutcome = "claimed" | "idle" | "deferred";
+
 interface BlockedAgent {
   key: string;
   count: () => Promise<HostRunCounts>;
-  start: () => Promise<unknown>;
+  start: () => Promise<HostRunCapStartOutcome>;
 }
 
 const blocked = new Map<string, BlockedAgent>();
@@ -199,19 +208,28 @@ function armRecheck() {
   recheckTimer.unref?.();
 }
 
-async function drainOnce() {
+/**
+ * One pass over waiting agents. An agent leaves the waiting list only when its
+ * start claimed work or found nothing runnable, and only if the start did not
+ * register it again. Each agent is tried at most once per drain cycle, so an
+ * agent that stays deferred cannot keep the cycle spinning; the re-check timer
+ * or the next freed slot retries it.
+ */
+async function drainOnce(attempted: Set<string>) {
   const config = readHostRunCapConfig();
   if (!config) {
     blocked.clear();
     return;
   }
   for (const [agentId, entry] of [...blocked]) {
+    if (attempted.has(agentId) || blocked.get(agentId) !== entry) continue;
     try {
       if (hostRunCapRoom(config, await entry.count(), entry.key).available <= 0) continue;
-      blocked.delete(agentId);
-      await entry.start();
+      attempted.add(agentId);
+      const outcome = await entry.start();
+      if (outcome !== "deferred" && blocked.get(agentId) === entry) blocked.delete(agentId);
     } catch (err) {
-      logger.warn({ err, agentId }, "failed to start queued work after a host run slot freed");
+      logger.warn({ err, agentId }, "failed to start queued work after a host run slot freed; it stays queued");
     }
   }
 }
@@ -227,10 +245,11 @@ export function requestHostRunCapDrain(): Promise<void> {
     return draining;
   }
   draining = (async () => {
+    const attempted = new Set<string>();
     do {
       drainRequested = false;
-      await drainOnce();
-    } while (drainRequested && blocked.size > 0);
+      await drainOnce(attempted);
+    } while (drainRequested && [...blocked.keys()].some((agentId) => !attempted.has(agentId)));
   })().finally(() => {
     draining = null;
     armRecheck();
