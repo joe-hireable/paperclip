@@ -24,7 +24,7 @@ The `codex_local` adapter runs OpenAI's Codex CLI locally. It supports session p
 | `env` | object | No | Environment variables (supports secret refs) |
 | `timeoutSec` | number | No | Process timeout (0 = no timeout) |
 | `graceSec` | number | No | Grace period before force-kill |
-| `fastMode` | boolean | No | Enables Codex Fast mode. Currently supported on `gpt-5.4` only and burns credits faster |
+| `fastMode` | boolean | No | Enables Codex Fast mode. Supported on GPT-6 (astra/sol/luna), GPT-6.1 Sol, GPT-5.6 (sol/terra/luna), GPT-5.5, GPT-5.4, and manual model IDs; burns credits faster |
 | `dangerouslyBypassApprovalsAndSandbox` | boolean | No | Skip safety checks (dev only) |
 
 ## Session Persistence
@@ -43,7 +43,7 @@ When `fastMode` is enabled, Paperclip adds Codex config overrides equivalent to:
 -c 'service_tier="fast"' -c 'features.fast_mode=true'
 ```
 
-Paperclip currently applies that only when the selected model is `gpt-5.4`. On other models, the toggle is preserved in config but ignored at execution time to avoid unsupported runs.
+Paperclip applies that when the selected model supports Fast mode: `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.4`, or a manual model ID (passed through as entered). On other models, the toggle is preserved in config but ignored at execution time to avoid unsupported runs.
 
 The environment test's hello probe runs `codex exec` with the configured model but always on the standard service tier, so a connection test does not spend Fast-mode credits. The test reports `codex_hello_probe_standard_tier` (info) when runs will use Fast mode, and `codex_fast_mode_unsupported_model` (warn) when Fast mode is configured for a model that cannot use it.
 

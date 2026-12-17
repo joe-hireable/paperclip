@@ -460,7 +460,7 @@ export async function testEnvironment(
           code: "codex_fast_mode_unsupported_model",
           level: "warn",
           message: configuredExecArgs.fastModeIgnoredReason,
-          hint: "Switch the agent model to GPT-5.4 or enter a manual model ID to enable Codex Fast mode.",
+          hint: "Switch the agent model to one that supports Codex Fast mode (for example gpt-6-sol or gpt-5.5) or enter a manual model ID.",
         });
       } else if (configuredExecArgs.fastModeApplied) {
         checks.push({
