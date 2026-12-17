@@ -45,6 +45,8 @@ When `fastMode` is enabled, Paperclip adds Codex config overrides equivalent to:
 
 Paperclip currently applies that only when the selected model is `gpt-5.4`. On other models, the toggle is preserved in config but ignored at execution time to avoid unsupported runs.
 
+The environment test's hello probe runs `codex exec` with the configured model but always on the standard service tier, so a connection test does not spend Fast-mode credits. The test reports `codex_hello_probe_standard_tier` (info) when runs will use Fast mode, and `codex_fast_mode_unsupported_model` (warn) when Fast mode is configured for a model that cannot use it.
+
 ## Managed `CODEX_HOME`
 
 When Paperclip is running inside a managed worktree instance (`PAPERCLIP_IN_WORKTREE=true`), the adapter instead uses a worktree-isolated `CODEX_HOME` under the Paperclip instance so Codex skills, sessions, logs, and other runtime state do not leak across checkouts. It seeds that isolated home from the user's main Codex home for shared auth/config continuity.

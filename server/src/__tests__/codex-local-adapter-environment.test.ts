@@ -7,7 +7,7 @@ import { testEnvironment } from "@paperclipai/adapter-codex-local/server";
 const itWindows = process.platform === "win32" ? it : it.skip;
 const itPosix = process.platform === "win32" ? it.skip : it;
 
-async function runProbeFixture(options: { failCleanup?: boolean; error?: string; managedProvider?: boolean } = {}) {
+async function runProbeFixture(options: { failCleanup?: boolean; error?: string; managedProvider?: boolean; model?: string; fastMode?: boolean } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-probe-result-"));
   const capture = path.join(root, "capture.json");
   const command = path.join(root, "codex");
@@ -32,7 +32,7 @@ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_t
   try {
     const result = await testEnvironment({
       companyId: "company-1", adapterType: "codex_local",
-      config: { engine: "cli", command, cwd: root, ...(options.managedProvider ? { managedAiConnection: { identity: "fixture" }, managedAiRouting: { kind: "openrouter" } } : {}), env: {
+      config: { engine: "cli", command, cwd: root, ...(options.model ? { model: options.model } : {}), ...(options.fastMode !== undefined ? { fastMode: options.fastMode } : {}), ...(options.managedProvider ? { managedAiConnection: { identity: "fixture" }, managedAiRouting: { kind: "openrouter" } } : {}), env: {
         ...(options.managedProvider ? { CODEX_HOME: managedHome, PAPERCLIP_AI_PROVIDER_KEY: "gateway-fixture-key" } : {}),
         OPENAI_API_KEY: options.managedProvider ? "" : "fixture-key", PROBE_CAPTURE: capture,
         PROBE_ERROR: options.error ?? "", PATH: `${root}${path.delimiter}${process.env.PATH ?? ""}`,
@@ -79,6 +79,27 @@ describe("codex_local environment diagnostics", () => {
   itPosix("still reports genuine provider authentication failures", async () => {
     const { result } = await runProbeFixture({ error: "Invalid API key" });
     expect(result.checks).toContainEqual(expect.objectContaining({ code: "codex_hello_probe_auth_required" }));
+  });
+
+  itPosix("probes the configured model on the standard tier when Fast mode is on", async () => {
+    const { result, capture } = await runProbeFixture({ model: "gpt-5.4", fastMode: true });
+    expect(capture.args).toEqual(expect.arrayContaining(["--model", "gpt-5.4"]));
+    expect(capture.args.join(" ")).not.toContain("service_tier");
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "codex_hello_probe_standard_tier", level: "info" }));
+    expect(result.checks).not.toContainEqual(expect.objectContaining({ code: "codex_fast_mode_unsupported_model" }));
+  });
+
+  itPosix("warns when Fast mode is configured for a model that cannot use it", async () => {
+    const { result, capture } = await runProbeFixture({ model: "gpt-5", fastMode: true });
+    expect(capture.args).toEqual(expect.arrayContaining(["--model", "gpt-5"]));
+    expect(result.checks).toContainEqual(expect.objectContaining({ code: "codex_fast_mode_unsupported_model", level: "warn" }));
+    expect(result.checks).not.toContainEqual(expect.objectContaining({ code: "codex_hello_probe_standard_tier" }));
+  });
+
+  itPosix("adds no Fast mode diagnostics when Fast mode is off", async () => {
+    const { result } = await runProbeFixture({ model: "gpt-5", fastMode: false });
+    expect(result.checks.map(check => check.code)).not.toEqual(expect.arrayContaining(["codex_fast_mode_unsupported_model"]));
+    expect(result.checks.map(check => check.code)).not.toContain("codex_hello_probe_standard_tier");
   });
 
   itPosix("keeps hello probes free of plugin synchronization and repository instructions", async () => {
