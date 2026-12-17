@@ -134,6 +134,8 @@ What the run receives:
   in their company, so no new permission is involved.
 - `contextSnapshot.paperclipIssueBatch` records which children were included
   (ids and headline fields only). A recovered run keeps that set.
+- If loading the children fails, a warning is logged and the run continues on
+  the parent issue alone with the normal single-issue prompt.
 
 Recording:
 

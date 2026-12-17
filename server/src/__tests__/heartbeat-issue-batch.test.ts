@@ -7,10 +7,16 @@ import {
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
-import { issueBatchMarkdown, readIssueBatchConfig } from "../services/heartbeat/issue-batch.js";
+import { issueBatchMarkdown, loadIssueBatch, readIssueBatchConfig } from "../services/heartbeat/issue-batch.js";
+import { logger } from "../middleware/logger.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+vi.mock("../services/heartbeat/issue-batch.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat/issue-batch.js")>();
+  return { ...actual, loadIssueBatch: vi.fn(actual.loadIssueBatch) };
+});
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -206,6 +212,29 @@ describePostgres("parent-issue batching delivered to an adapter", () => {
     expect(result.context.paperclipIssueBatch).toBeUndefined();
     const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, result.finished.id));
     expect(events.some(event => event.eventType === "issue_batch")).toBe(false);
+  }, 60_000);
+
+  it("runs the parent issue on its own when loading the batch fails", async () => {
+    vi.stubEnv("PAPERCLIP_ISSUE_BATCH_LABEL", "batch");
+    const f = await seed();
+    const child = await f.child({ title: "Unreachable package" });
+    vi.mocked(loadIssueBatch).mockRejectedValueOnce(new Error("batch query failed"));
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      const { finished, context } = await execute(f);
+      expect(context.paperclipIssueBatch).toBeUndefined();
+      const full = String(context.paperclipTaskMarkdown);
+      expect(full).toContain("Parent description canary");
+      expect(full).not.toContain("Batched work packages");
+      expect(full).not.toContain(child);
+      expect((finished.resultJson as Record<string, unknown> | null)?.issueBatch).toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ runId: finished.id, issueId: f.parentId }),
+        "failed to load batched child issues; running the parent issue on its own",
+      );
+    } finally {
+      warn.mockRestore();
+    }
   }, 60_000);
 
   it("matches the label case-insensitively and caps children and description length", async () => {

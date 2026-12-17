@@ -3,6 +3,7 @@ import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
+import { logger } from "../../middleware/logger.js";
 import { isConversation } from "../agent-conversations.js";
 import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
@@ -348,6 +349,12 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         savedChildIds: input.policy.recovering
           ? savedIssueBatch?.parentIssueId === issueRef.id ? savedIssueBatch.children.map((child) => child.id) : []
           : null,
+      }).catch((err) => {
+        logger.warn(
+          { err, runId: run.id, issueId: issueRef.id },
+          "failed to load batched child issues; running the parent issue on its own",
+        );
+        return null;
       })
     : null;
   if (issueBatch) {
