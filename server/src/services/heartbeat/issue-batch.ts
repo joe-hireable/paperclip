@@ -159,7 +159,7 @@ export async function loadIssueBatch(db: Db, input: {
   const omittedCount = saved ? 0 : await (async () => {
     if (rows.length <= config.maxChildren) return 0;
     const [{ count }] = await db.select({ count: sql<number>`count(*)` }).from(issues).where(where);
-    return Number(count) - included.length;
+    return Math.max(0, Number(count) - included.length);
   })();
   const redaction = createRunSecretRedactionRegistry(db);
   const children = await Promise.all(included.map(async (row) => {
@@ -260,9 +260,14 @@ export async function collectIssueBatchOutcome(db: Db, input: {
 }
 
 /** Merge the per-child outcome into the run's result without replacing other fields. */
-export async function recordIssueBatchOutcome(db: Db, runId: string, snapshot: IssueBatchSnapshot, outcome: IssueBatchChildOutcome[]) {
+export async function recordIssueBatchOutcome(
+  db: Db,
+  run: { companyId: string; runId: string },
+  snapshot: IssueBatchSnapshot,
+  outcome: IssueBatchChildOutcome[],
+) {
   const value = { parentIssueId: snapshot.parentIssueId, label: snapshot.label, children: outcome };
   await db.update(heartbeatRuns).set({
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ issueBatch: value })}::jsonb`,
-  }).where(eq(heartbeatRuns.id, runId));
+  }).where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.companyId, run.companyId)));
 }

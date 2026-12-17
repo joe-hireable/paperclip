@@ -1449,7 +1449,7 @@ export function heartbeatService(
   ) {
     try {
       const outcome = await collectIssueBatchOutcome(db, { companyId, runId: run.id, snapshot });
-      await recordIssueBatchOutcome(db, run.id, snapshot, outcome);
+      await recordIssueBatchOutcome(db, { companyId, runId: run.id }, snapshot, outcome);
       await appendRunEvent(run, {
         eventType: "issue_batch", stream: "system", level: "info",
         message: "Recorded batched child issue outcomes",
@@ -2742,7 +2742,7 @@ export function heartbeatService(
           eventType: "issue_batch", stream: "system", level: "info",
           message: `Batched ${issueBatch.children.length} child issue(s) into this run`,
           payload: { parentIssueId: issueBatch.parentIssueId, label: issueBatch.label, children: issueBatch.children, omittedCount: issueBatch.omittedCount },
-        });
+        }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to record the batched child issues event"));
       }
       const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
         agentConfig: config,

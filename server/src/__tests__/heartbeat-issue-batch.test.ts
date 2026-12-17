@@ -7,7 +7,7 @@ import {
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { prepareHeartbeatTaskContext } from "../services/heartbeat/task-context.js";
-import { issueBatchMarkdown, loadIssueBatch, readIssueBatchConfig } from "../services/heartbeat/issue-batch.js";
+import { issueBatchMarkdown, loadIssueBatch, readIssueBatchConfig, recordIssueBatchOutcome } from "../services/heartbeat/issue-batch.js";
 import { logger } from "../middleware/logger.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
@@ -279,5 +279,35 @@ describePostgres("parent-issue batching delivered to an adapter", () => {
     const unbatched: Record<string, unknown> = { issueId: f.parentId };
     expect((await prepare(unbatched)).issueBatch).toBeNull();
     expect(unbatched.paperclipIssueBatch).toBeUndefined();
+  }, 60_000);
+
+  it("redacts the parent issue's secrets from batched child titles", async () => {
+    vi.stubEnv("PAPERCLIP_ISSUE_BATCH_LABEL", "batch");
+    const f = await seed();
+    const secret = "parent-secret-canary";
+    const priorRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: priorRunId, companyId: f.companyId, agentId: f.agentId,
+      invocationSource: "on_demand", status: "succeeded", contextSnapshot: { issueId: f.parentId } });
+    await createRunSecretRedactionRegistry(db).register(f.companyId, priorRunId, secret);
+    const child = await f.child({ title: `Rotate ${secret}` });
+    const { finished, context } = await execute(f);
+    expect(context.paperclipIssueBatch).toMatchObject({ children: [expect.objectContaining({ id: child })] });
+    expect(JSON.stringify(context)).not.toContain(secret);
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, finished.id));
+    const batchEvents = events.filter(event => event.eventType === "issue_batch");
+    expect(batchEvents).toHaveLength(2);
+    expect(JSON.stringify(batchEvents)).not.toContain(secret);
+  }, 60_000);
+
+  it("records batch outcomes only on a run in the given company", async () => {
+    const f = await seed();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "succeeded", issueId: f.parentId }).returning();
+    const snapshot = { version: 1 as const, parentIssueId: f.parentId, label: "batch", omittedCount: 0, children: [] };
+    await recordIssueBatchOutcome(db, { companyId: randomUUID(), runId: run.id }, snapshot, []);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.resultJson).toBeNull();
+    await recordIssueBatchOutcome(db, { companyId: f.companyId, runId: run.id }, snapshot, []);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]?.resultJson)
+      .toMatchObject({ issueBatch: { parentIssueId: f.parentId, children: [] } });
   }, 60_000);
 });

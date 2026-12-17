@@ -418,8 +418,10 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       paperclipTaskMarkdownCompact: context.paperclipTaskMarkdownCompact,
       paperclipTaskMarkdownAssignment: context.paperclipTaskMarkdownAssignment,
       paperclipTaskMarkdownAssignmentCompact: context.paperclipTaskMarkdownAssignmentCompact,
+      paperclipIssueBatch: context[ISSUE_BATCH_CONTEXT_KEY],
     });
     context.paperclipIssue = redactedWakeContext.paperclipIssue;
+    if (redactedWakeContext.paperclipIssueBatch) context[ISSUE_BATCH_CONTEXT_KEY] = redactedWakeContext.paperclipIssueBatch;
     if (redactedWakeContext.paperclipCase) context.paperclipCase = redactedWakeContext.paperclipCase;
     context.paperclipTaskCommunicationGuidance = redactedWakeContext.paperclipTaskCommunicationGuidance;
     if (redactedWakeContext.paperclipWakeComment) {
@@ -475,6 +477,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     ? { key: pinnedSkillTestContext.skillKey, versionId: pinnedSkillTestContext.skillVersionId } : null;
   return {
     continuationSummary, executionContinuation, paperclipWakePayload, safeWakeComments, safeWakeCommentContext, pinnedSkillTest,
-    issueBatch: issueBatch ? issueBatchSnapshot(issueBatch) : null,
+    issueBatch: issueBatch ? readIssueBatchSnapshot(context) : null,
   };
 }
