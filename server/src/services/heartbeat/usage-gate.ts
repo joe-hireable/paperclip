@@ -115,6 +115,7 @@ export async function loadUsageGateSnapshots(
   db: Db,
   agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">,
   account: UsageGateAccount,
+  opts: { signal?: AbortSignal } = {},
 ): Promise<UsageGateSnapshotSource[]> {
   const select = (filter: SQL | undefined) => db
     .select({
@@ -132,6 +133,7 @@ export async function loadUsageGateSnapshots(
     const rows: Row[] = [];
     let after: string | null = null;
     for (;;) {
+      opts.signal?.throwIfAborted();
       const page: Row[] = await select(and(filter, after ? gt(agents.id, after) : undefined))
         .orderBy(asc(agents.id))
         .limit(ACCOUNT_AGENTS_PAGE_SIZE);

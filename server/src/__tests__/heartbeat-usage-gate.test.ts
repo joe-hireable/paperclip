@@ -207,8 +207,15 @@ describePostgres("heartbeat pre-dispatch usage gate", () => {
     await db.insert(agentRuntimeState).values(ids.map((agentId, index) => ({ agentId, companyId: company.companyId, adapterType,
       stateJson: { providerRateLimits: snapshot(index === ids.length - 1 ? 96 : 40) } })));
     const [agent] = await db.select().from(agents).where(eq(agents.id, ids[0]!));
-    const sources = await loadUsageGateSnapshots(db, agent, resolveUsageGateAccount(agent, { shareUnboundLogins: false }));
+    const account = resolveUsageGateAccount(agent, { shareUnboundLogins: false });
+    const sources = await loadUsageGateSnapshots(db, agent, account);
     expect(new Set(sources.map(source => source.agentId))).toEqual(new Set(ids));
+
+    // Once the caller gives up, no further page is read.
+    const controller = new AbortController();
+    const abandoned = loadUsageGateSnapshots(db, agent, account, { signal: controller.signal });
+    controller.abort(new Error("gave up"));
+    await expect(abandoned).rejects.toThrow("gave up");
 
     const f = await seedAgent(company, null, binding);
     const held = await wake(f);

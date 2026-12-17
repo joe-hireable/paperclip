@@ -18,14 +18,20 @@ import {
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
 
-async function withTimeout<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+/** Rejects after `ms` and aborts the signal handed to `work`, so it can stop early. */
+async function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: number, message: string): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(message)), ms);
+    timer = setTimeout(() => {
+      const err = new Error(message);
+      controller.abort(err);
+      reject(err);
+    }, ms);
     timer.unref?.();
   });
   try {
-    return await Promise.race([work, timeout]);
+    return await Promise.race([work(controller.signal), timeout]);
   } finally {
     clearTimeout(timer);
   }
@@ -152,7 +158,11 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     let decision;
     try {
       decision = evaluateUsageGate(
-        await withTimeout(loadUsageGateSnapshots(db, agent, account), USAGE_GATE_READ_TIMEOUT_MS, "usage gate snapshot read timed out"),
+        await withTimeout(
+          (signal) => loadUsageGateSnapshots(db, agent, account, { signal }),
+          USAGE_GATE_READ_TIMEOUT_MS,
+          "usage gate snapshot read timed out",
+        ),
         config,
         now,
       );
