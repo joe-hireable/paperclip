@@ -190,7 +190,7 @@ describePostgres("heartbeat host-wide concurrent run cap", () => {
     await awaitStarted(first);
     const runWaiting = await wake(waiting);
     await expectStillQueued(runWaiting, waiting.agentId);
-    const busyQueued = [];
+    const busyQueued: string[] = [];
     for (const f of backlog) busyQueued.push(await wake(f));
     expect(hostRunCapBlockedAgentIds()).toEqual([waiting.agentId, busy.agentId]);
 
