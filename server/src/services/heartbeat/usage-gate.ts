@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentRuntimeState, agents } from "@paperclipai/db";
 import {
@@ -32,7 +32,9 @@ export interface UsageGateConfig {
 export const USAGE_GATE_DEFAULT_STALE_MINUTES = 180;
 /** A hold never schedules its re-check further out than the provider-limit wait does. */
 export const USAGE_GATE_MAX_HOLD_MS = 24 * 60 * 60_000;
-const MAX_ACCOUNT_AGENTS = 200;
+/** Reading account snapshots longer than this lets the run start without the gate. */
+export const USAGE_GATE_READ_TIMEOUT_MS = 2_000;
+const ACCOUNT_AGENTS_PAGE_SIZE = 200;
 
 function readPercent(value: string | undefined): number | null {
   if (value === undefined || value.trim() === "") return null;
@@ -114,7 +116,7 @@ export async function loadUsageGateSnapshots(
   agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">,
   account: UsageGateAccount,
 ): Promise<UsageGateSnapshotSource[]> {
-  const base = db
+  const select = (filter: SQL | undefined) => db
     .select({
       agentId: agents.id,
       adapterType: agents.adapterType,
@@ -123,24 +125,38 @@ export async function loadUsageGateSnapshots(
       stateJson: agentRuntimeState.stateJson,
     })
     .from(agentRuntimeState)
-    .innerJoin(agents, and(eq(agents.id, agentRuntimeState.agentId), eq(agents.companyId, agentRuntimeState.companyId)));
+    .innerJoin(agents, and(eq(agents.id, agentRuntimeState.agentId), eq(agents.companyId, agentRuntimeState.companyId)))
+    .where(filter);
+  type Row = Awaited<ReturnType<typeof select>>[number];
+  const allPages = async (filter: SQL | undefined) => {
+    const rows: Row[] = [];
+    let after: string | null = null;
+    for (;;) {
+      const page: Row[] = await select(and(filter, after ? gt(agents.id, after) : undefined))
+        .orderBy(asc(agents.id))
+        .limit(ACCOUNT_AGENTS_PAGE_SIZE);
+      rows.push(...page);
+      if (page.length < ACCOUNT_AGENTS_PAGE_SIZE) return rows;
+      after = page[page.length - 1]!.agentId;
+    }
+  };
   const hasSnapshot = isNotNull(sql`${agentRuntimeState.stateJson} -> 'providerRateLimits'`);
-  let rows: Awaited<typeof base>;
+  let rows: Row[];
   if (account.scope === "ai_connection") {
     const connectionId = account.key.slice(account.key.lastIndexOf(":") + 1);
-    rows = await base.where(and(
+    rows = await allPages(and(
       eq(agentRuntimeState.companyId, agent.companyId),
       hasSnapshot,
       sql`${agents.runtimeConfig} #>> '{aiConnection,connectionId}' = ${connectionId}`,
-    )).limit(MAX_ACCOUNT_AGENTS);
+    ));
   } else if (account.scope === "unbound_login") {
-    rows = (await base.where(and(
+    rows = (await allPages(and(
       eq(agentRuntimeState.companyId, agent.companyId),
       hasSnapshot,
       sql`coalesce(${agents.runtimeConfig} -> 'aiConnection', 'null'::jsonb) = 'null'::jsonb`,
-    )).limit(MAX_ACCOUNT_AGENTS)).filter((row) => harnessProvider(row) === account.provider);
+    ))).filter((row) => harnessProvider(row) === account.provider);
   } else {
-    rows = await base.where(and(
+    rows = await select(and(
       eq(agentRuntimeState.companyId, agent.companyId),
       eq(agentRuntimeState.agentId, agent.id),
     ));

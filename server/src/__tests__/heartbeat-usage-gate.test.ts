@@ -8,8 +8,13 @@ import { agentRuntimeState, agents, authUsers, companies, companyMemberships, cr
 import { PROVIDER_RATE_LIMITS_SCHEMA } from "@paperclipai/shared";
 import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { loadUsageGateSnapshots, resolveUsageGateAccount } from "../services/heartbeat/usage-gate.js";
+import { loadUsageGateSnapshots, resolveUsageGateAccount, USAGE_GATE_READ_TIMEOUT_MS } from "../services/heartbeat/usage-gate.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+
+vi.mock("../services/heartbeat/usage-gate.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/heartbeat/usage-gate.js")>();
+  return { ...actual, loadUsageGateSnapshots: vi.fn(actual.loadUsageGateSnapshots) };
+});
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
 if (!recoveryPostgresSupport.supported) console.warn(`Skipping usage gate tests: ${recoveryPostgresSupport.reason}`);
@@ -189,5 +194,36 @@ describePostgres("heartbeat pre-dispatch usage gate", () => {
     const sources = await loadUsageGateSnapshots(db, agent, account);
     expect(account.scope).toBe("ai_connection");
     expect(sources.map(source => source.agentId).sort()).toEqual([first.agentId, second.agentId].sort());
+  }, 60_000);
+
+  it("reads every agent on an account with more agents than one page", async () => {
+    vi.stubEnv("PAPERCLIP_USAGE_GATE_HOLD_PERCENT", "90");
+    const company = await seedCompany();
+    const connectionId = randomUUID();
+    const binding = { aiConnection: { mode: "shared", provider: "openai", method: "subscription", connectionId, grantId: randomUUID() } };
+    const ids = Array.from({ length: 205 }, () => randomUUID()).sort();
+    await db.insert(agents).values(ids.map(id => ({ id, companyId: company.companyId, name: "Pool agent", adapterType, status: "idle",
+      adapterConfig: {}, runtimeConfig: binding })));
+    await db.insert(agentRuntimeState).values(ids.map((agentId, index) => ({ agentId, companyId: company.companyId, adapterType,
+      stateJson: { providerRateLimits: snapshot(index === ids.length - 1 ? 96 : 40) } })));
+    const [agent] = await db.select().from(agents).where(eq(agents.id, ids[0]!));
+    const sources = await loadUsageGateSnapshots(db, agent, resolveUsageGateAccount(agent, { shareUnboundLogins: false }));
+    expect(new Set(sources.map(source => source.agentId))).toEqual(new Set(ids));
+
+    const f = await seedAgent(company, null, binding);
+    const held = await wake(f);
+    expect(dispatched.has(held.id)).toBe(false);
+    expect(held.resultJson).toMatchObject({ providerLimitWait: { usageGate: { scope: "ai_connection", sourceAgentId: ids[ids.length - 1] } } });
+  }, 60_000);
+
+  it("starts the work when reading usage snapshots does not finish in time", async () => {
+    vi.stubEnv("PAPERCLIP_USAGE_GATE_HOLD_PERCENT", "90");
+    const f = await seedAgent(await seedCompany(), snapshot(99));
+    vi.mocked(loadUsageGateSnapshots).mockImplementationOnce(() => new Promise(() => {}));
+    const startedAt = Date.now();
+    const finished = await wake(f);
+    expect(dispatched.has(finished.id)).toBe(true);
+    expect(finished.status).toBe("succeeded");
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(USAGE_GATE_READ_TIMEOUT_MS - 100);
   }, 60_000);
 });

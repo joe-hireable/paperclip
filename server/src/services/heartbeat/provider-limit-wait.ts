@@ -7,6 +7,7 @@ import { parseObject } from "../../adapters/utils.js";
 import {
   evaluateUsageGate,
   loadUsageGateSnapshots,
+  USAGE_GATE_READ_TIMEOUT_MS,
   readUsageGateConfig,
   resolveUsageGateAccount,
   type UsageGateAccount,
@@ -16,6 +17,19 @@ import {
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type Agent = typeof agents.$inferSelect;
+
+async function withTimeout<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface ProviderLimitWaitDependencies {
   setRunStatusIfRunning: (runId: string, status: "cancelled", patch: {
@@ -137,7 +151,11 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     const account = resolveUsageGateAccount(agent, config);
     let decision;
     try {
-      decision = evaluateUsageGate(await loadUsageGateSnapshots(db, agent, account), config, now);
+      decision = evaluateUsageGate(
+        await withTimeout(loadUsageGateSnapshots(db, agent, account), USAGE_GATE_READ_TIMEOUT_MS, "usage gate snapshot read timed out"),
+        config,
+        now,
+      );
     } catch (err) {
       logger.warn({ err, runId: run.id }, "usage gate evidence unavailable before dispatch");
       return null;

@@ -34,8 +34,8 @@ Behaviour:
 - **Warn.** A `usage_gate` run event with level `warn` records the window,
   percentage, and threshold; the run continues.
 - **Fail open.** Missing snapshots, unparseable snapshots, stale snapshots,
-  windows whose reset time has passed, and database read errors never block a
-  run. The provider still enforces its own limit, and the existing
+  windows whose reset time has passed, database read errors, and a snapshot
+  read that takes longer than 2 seconds never block a run. The provider still enforces its own limit, and the existing
   provider-limit wait handles a real refusal.
 - **Exemptions** match the existing provider-limit wait: manual runs, resumed
   admitted runs, conversation turns, and AI connection pool routing always start.
@@ -44,7 +44,7 @@ Account grouping:
 
 - Agents bound to the same AI connection (`runtimeConfig.aiConnection` with
   mode `shared` or `delegated`) share one account: the gate takes the fullest
-  fresh window reported by any of them.
+  fresh window reported by any of them, however many agents share it.
 - Agents without a binding are gated individually unless
   `PAPERCLIP_USAGE_GATE_SHARE_UNBOUND_LOGINS=true`. Paperclip cannot prove from
   stored config that two unbound agents use the same login (an agent can carry
