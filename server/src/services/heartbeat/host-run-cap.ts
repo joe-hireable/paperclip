@@ -67,7 +67,9 @@ export function hostRunCapKey(
   if (config.includedTypes) {
     return config.includedTypes.has(agent.adapterType) || config.includedTypes.has(harness) ? harness : null;
   }
-  return HOST_RUN_CAP_REMOTE_ADAPTER_TYPES.has(agent.adapterType) ? null : harness;
+  return HOST_RUN_CAP_REMOTE_ADAPTER_TYPES.has(agent.adapterType) || HOST_RUN_CAP_REMOTE_ADAPTER_TYPES.has(harness)
+    ? null
+    : harness;
 }
 
 export interface HostRunCounts {

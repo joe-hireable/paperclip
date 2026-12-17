@@ -56,6 +56,13 @@ describe("hostRunCapKey", () => {
     expect(hostRunCapKey(cap(2), { adapterType: "http", adapterConfig: {} })).toBeNull();
   });
 
+  it("skips a runner agent whose provider resolves to a remote harness", () => {
+    for (const provider of ["http", "cursor_cloud", "hermes_gateway", "openclaw_gateway"]) {
+      expect(hostRunCapKey(cap(2), { adapterType: "paperclip_runner", adapterConfig: { provider } })).toBeNull();
+    }
+    expect(hostRunCapKey(cap(2), { adapterType: "paperclip_runner", adapterConfig: { provider: "opencode" } })).toBe("opencode_local");
+  });
+
   it("counts only the configured types when a list is set", () => {
     const config = { ...cap(2), includedTypes: new Set(["claude_local"]) };
     expect(hostRunCapKey(config, { adapterType: "codex_local", adapterConfig: {} })).toBeNull();

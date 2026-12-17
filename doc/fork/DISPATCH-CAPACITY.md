@@ -65,7 +65,7 @@ than the machine can hold.
 | --- | --- | --- |
 | `PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS` | unset (unlimited) | Maximum concurrently running local runs on this instance. |
 | `PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS_BY_ADAPTER` | unset | Optional per-harness sub-caps, e.g. `codex_local=2,claude_local=1`. Keys are harness types, so a Paperclip runner agent on the Codex harness counts as `codex_local`. Works with or without the instance cap. |
-| `PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS_ADAPTERS` | unset | Optional comma-separated adapter or harness types that count toward the cap. When unset, every adapter except the remote ones (`http`, `cursor_cloud`, `hermes_gateway`, `openclaw_gateway`) counts. |
+| `PAPERCLIP_MAX_CONCURRENT_LOCAL_RUNS_ADAPTERS` | unset | Optional comma-separated adapter or harness types that count toward the cap. When unset, every adapter except the remote ones (`http`, `cursor_cloud`, `hermes_gateway`, `openclaw_gateway`) counts. A Paperclip runner agent whose provider resolves to one of those remote types does not count either. |
 
 Behaviour:
 
