@@ -11,6 +11,7 @@ import {
   isClaudeUnknownSessionError,
   isClaudeImageProcessingError,
   isClaudeModelNotFoundError,
+  isClaudeContextWindowExhaustedError,
 } from "./parse.js";
 
 describe("detectClaudeLoginRequired", () => {
@@ -581,3 +582,24 @@ describe("interrupted Claude accounting", () => {
     expect(parsed.costUsd).toBeNull();
   });
 });
+
+describe("isClaudeContextWindowExhaustedError", () => {
+  it("detects prompt-too-long and compacting-failed diagnostics", () => {
+    expect(isClaudeContextWindowExhaustedError({
+      is_error: true,
+      result: "Prompt is too long",
+    })).toBe(true);
+    expect(isClaudeContextWindowExhaustedError({
+      is_error: true,
+      result: "Compacting failed: Conversation too long",
+    })).toBe(true);
+  });
+
+  it("ignores unrelated failures", () => {
+    expect(isClaudeContextWindowExhaustedError({
+      is_error: true,
+      result: "Rate limit exceeded. Try again later.",
+    })).toBe(false);
+  });
+});
+

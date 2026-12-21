@@ -80,6 +80,8 @@ import {
   isClaudePoisonedPreviousMessageIdError,
   isClaudeImageProcessingError,
   isClaudeModelNotFoundError,
+  isClaudeContextWindowExhaustedError,
+  claudeStreamHasToolUse,
 } from "./parse.js";
 import {
   materializeRemoteClaudeConfig,
@@ -1037,7 +1039,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
     const parsedStream = parseClaudeStreamJson(proc.stdout);
     const parsed = parsedStream.resultJson ?? parseJson(proc.stdout);
-    return { proc, parsedStream, parsed };
+    const hadToolUseOrIncompleteHistory =
+      parsedStream.sawToolUse || claudeStreamHasToolUse(proc.stdout);
+    return { proc, parsedStream, parsed, hadToolUseOrIncompleteHistory };
   };
 
   const toAdapterResult = (
@@ -1045,6 +1049,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       proc: RunProcessResult;
       parsedStream: ReturnType<typeof parseClaudeStreamJson>;
       parsed: Record<string, unknown> | null;
+      hadToolUseOrIncompleteHistory: boolean;
     },
     opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
   ): AdapterExecutionResult => {
@@ -1192,6 +1197,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       (asString(parsed.session_id, opts.fallbackSessionId ?? "") || opts.fallbackSessionId);
     const clearSessionForMaxTurns = isClaudeMaxTurnsResult(parsed);
     const poisonedPreviousMessageId = isClaudePoisonedPreviousMessageIdError(parsed);
+    const contextWindowExhausted = isClaudeContextWindowExhaustedError(parsed);
     // Fable 5 policy refusals exit cleanly (exitCode=0, is_error=false), so this
     // is intentionally independent of `failed` — otherwise a refusal looks like a
     // successful run to Paperclip and the heartbeat stalls silently. See RY-604.
@@ -1207,7 +1213,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     // /v1/messages and the issue is permanently unrecoverable until the
     // sessionId is dropped server-side. Drop here so resolveNextSessionState
     // calls clearTaskSessions on the next heartbeat. See RED-978 / RED-976.
-    const shouldDropSessionForPoison = poisonedPreviousMessageId;
+    const shouldDropSessionForPoison = poisonedPreviousMessageId || (failed && contextWindowExhausted);
     const resolvedSessionId = shouldDropSessionForPoison ? null : rawResolvedSessionId;
     const resolvedSessionParams = resolvedSessionId
       ? ({
@@ -1233,6 +1239,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       !loginMeta.requiresLogin &&
       !clearSessionForMaxTurns &&
       !poisonedPreviousMessageId &&
+      !contextWindowExhausted &&
       isClaudeProviderQuotaError({
         parsed,
         stdout: proc.stdout,
@@ -1244,6 +1251,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       !loginMeta.requiresLogin &&
       !clearSessionForMaxTurns &&
       !poisonedPreviousMessageId &&
+      !contextWindowExhausted &&
       !providerQuota &&
       isClaudeTransientUpstreamError({
         parsed,
@@ -1273,7 +1281,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       // error_max_turns run that merely *mentions* the phrase would otherwise
       // be sealed as model_not_found. Same guard the providerQuota and
       // transientUpstream branches above already apply.
-      : failed && !clearSessionForMaxTurns && !poisonedPreviousMessageId && isClaudeModelNotFoundError({
+      : failed && !clearSessionForMaxTurns && !poisonedPreviousMessageId && !contextWindowExhausted && isClaudeModelNotFoundError({
         parsed,
         stdout: proc.stdout,
         stderr: proc.stderr,
@@ -1284,6 +1292,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ? "max_turns_exhausted"
       : failed && poisonedPreviousMessageId
       ? "claude_poisoned_previous_message_id"
+      : failed && contextWindowExhausted
+      ? "context_window_exhausted"
       : providerQuota
       ? "provider_quota"
       : transientUpstream
@@ -1302,6 +1312,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ...parsed,
       ...(failed && clearSessionForMaxTurns ? { stopReason: "max_turns_exhausted" } : {}),
       ...(failed && poisonedPreviousMessageId ? { stopReason: "claude_poisoned_previous_message_id" } : {}),
+      ...(failed && contextWindowExhausted ? { stopReason: "context_window_exhausted" } : {}),
       ...(claudeRefusal ? { stopReason: "refusal", errorFamily: "model_refusal" } : {}),
       ...(errorFamily ? { errorFamily } : {}),
       ...(transientRetryNotBefore ? { retryNotBefore: transientRetryNotBefore.toISOString() } : {}),
@@ -1339,6 +1350,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // state error. Force the server to drop persisted session state for
         // this issue so the next continuation starts from a clean slate.
         poisonedPreviousMessageId ||
+        (failed && contextWindowExhausted) ||
         Boolean(opts.clearSessionOnMissingSession && !resolvedSessionId),
     };
   };
@@ -1430,6 +1442,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "poisoned"
           : isClaudeImageProcessingError(initial.parsed)
           ? "image"
+          : isClaudeContextWindowExhaustedError(initial.parsed) && !initial.hadToolUseOrIncompleteHistory
+          ? "context_exhausted"
           : null
         : null;
 
@@ -1439,6 +1453,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "returned a poisoned message-id"
           : sessionErrorKind === "image"
           ? "contains an unprocessable image"
+          : sessionErrorKind === "context_exhausted"
+          ? "exhausted its context window before tool work"
           : "is unavailable";
       await onLog(
         "stdout",

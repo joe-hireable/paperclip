@@ -294,6 +294,17 @@ describe("buildStrandedRecoveryEscalationNotice", () => {
     ).toBe("Error: not logged in to Claude");
   });
 
+  it("titles context-window exhaustion as a session reset", () => {
+    expect(
+      buildStrandedRecoveryEscalationNotice({
+        seed: buildImmediateExecutionPathRecoveryNoticeSeed({ status: "in_progress" }),
+        recoveryActionId: actionId,
+        recoveryOwner: null,
+        sourceRun: { ...sourceRun, errorCode: "context_window_exhausted" },
+      }).presentation.title,
+    ).toBe("Context window full — session reset");
+  });
+
   it("is matched by the metadata-based escalation dedupe matcher", () => {
     const notice = buildStrandedRecoveryEscalationNotice({
       seed: buildImmediateExecutionPathRecoveryNoticeSeed({ status: "todo" }),
