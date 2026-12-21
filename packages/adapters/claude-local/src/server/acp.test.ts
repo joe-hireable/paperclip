@@ -21,6 +21,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async (importActual) => {
 import { prepareAdapterExecutionTargetRuntime } from "@paperclipai/adapter-utils/execution-target";
 import {
   buildClaudeAcpConfig,
+  createClaudeAcpCompactionLoopGuard,
   createClaudeAcpExecutor,
   nodeVersionMeetsClaudeAcpMinimum,
   resolveClaudeAcpBillingIdentity,
@@ -1769,5 +1770,20 @@ describe("resolveClaudeAcpBillingIdentity", () => {
         executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/work" },
       } as never).billingType,
     ).toBe("subscription");
+  });
+});
+
+describe("createClaudeAcpCompactionLoopGuard", () => {
+  it("trips on consecutive unproductive compactions and resets on progress or transient provider failures", () => {
+    const guard = createClaudeAcpCompactionLoopGuard();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "\n\nCompacting failed: API Error: 529 Overloaded", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "\n\nCompacting completed.", stream: "output", tag: "agent_message_chunk" })).toBeNull();
+    expect(guard.observeEvent({ type: "text_delta", text: "Compacting...", stream: "output", tag: "agent_message_chunk" })).toMatchObject({
+      code: "context_window_exhausted",
+    });
+    expect(guard.isExhaustedFailureMessage?.("Prompt is too long")).toBe(true);
+    expect(guard.isExhaustedFailureMessage?.("Rate limit exceeded")).toBe(false);
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { claudeLocalReasoningEffortsForModel, DEFAULT_CLAUDE_LOCAL_MODEL, resolveClaudeModel } from "./index.js";
+import { claudeLocalReasoningEffortsForModel, DEFAULT_CLAUDE_LOCAL_MODEL, models, resolveClaudeModel } from "./index.js";
 import { minimumClaudeCliVersionForModel } from "./server/cli-capabilities.js";
 
 describe("Claude model defaults", () => {
@@ -46,5 +46,9 @@ describe("Claude model defaults", () => {
   ])("keeps provider-specific defaults for %j", (env) => {
     expect(resolveClaudeModel(undefined, env)).toBe("");
     expect(resolveClaudeModel("provider-model", env)).toBe("provider-model");
+  });
+
+  it("exposes Claude Sonnet 5.5 1M in the model catalog", () => {
+    expect(models).toContainEqual({ id: "claude-sonnet-5-5[1m]", label: "Claude Sonnet 5.5 (1M)" });
   });
 });

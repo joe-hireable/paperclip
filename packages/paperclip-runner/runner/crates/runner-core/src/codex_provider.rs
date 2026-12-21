@@ -823,6 +823,7 @@ pub struct CodexProvider {
     settled_provider_turn_ids: SettledProviderTurnIds,
     descendant_thread_ids: BTreeSet<String>,
     notification_identity_diagnostics: usize,
+    unauthorized_tool_diagnostics: usize,
     rejected_accepted_turn: Option<RejectedAcceptedTurn>,
     quarantined: bool,
     trace: Option<ProviderTraceSink>,
@@ -1251,6 +1252,7 @@ impl CodexProvider {
             settled_provider_turn_ids: SettledProviderTurnIds::default(),
             descendant_thread_ids: BTreeSet::new(),
             notification_identity_diagnostics: 0,
+            unauthorized_tool_diagnostics: 0,
             rejected_accepted_turn: None,
             quarantined: false,
             trace: ProviderTraceSink::from_environment(),
@@ -1503,6 +1505,7 @@ impl CodexProvider {
         self.active_turn_result_authoritative = false;
         self.completion_reconciliation_pending = false;
         self.expected_shutdown = false;
+        self.unauthorized_tool_diagnostics = 0;
         Ok(true)
     }
 
@@ -2209,6 +2212,7 @@ impl CodexProvider {
         self.active_turn_result_authoritative = false;
         self.completion_reconciliation_pending = false;
         self.completed_tool_call_ids.clear();
+        self.unauthorized_tool_diagnostics = 0;
         // Retain the prior settled identity while the next turn runs. Besides
         // recognizing delayed prior-turn requests, this fails closed if a
         // provider ambiguously reuses the same turn id for fresh work.
@@ -2627,6 +2631,36 @@ impl CodexProvider {
         }))
     }
 
+    fn reject_unauthorized_tool_request(
+        &mut self,
+        rpc_id: Value,
+        operation_id: &str,
+    ) -> Result<Option<CodexProviderEvent>, LocalRunnerError> {
+        let bounded_tool = bounded_method(operation_id);
+        let display_tool = if bounded_tool.is_empty() {
+            "unknown"
+        } else {
+            bounded_tool.as_str()
+        };
+        let message = format!("Paperclip did not authorize tool {display_tool} for this run");
+        self.send_courtesy_response(&json!({
+            "id": rpc_id,
+            "result": codex_tool_failure(&message),
+        }))?;
+        if self.unauthorized_tool_diagnostics >= 32 {
+            return Ok(None);
+        }
+        self.unauthorized_tool_diagnostics += 1;
+        Ok(Some(CodexProviderEvent::Notification {
+            method: "warning".to_owned(),
+            params: json!({
+                "message": format!("rejected unauthorized tool {display_tool}"),
+                "providerMethod": "item/tool/call",
+                "operationId": display_tool,
+            }),
+        }))
+    }
+
     fn reject_post_terminal_request(
         &mut self,
         rpc_id: Value,
@@ -3032,14 +3066,7 @@ impl CodexProvider {
                     "Codex tool name",
                 )?;
                 if !self.authorized_tool_ids.contains(&operation_id) {
-                    self.send_courtesy_response(&json!({
-                        "id": rpc_id,
-                        "result": codex_tool_failure("Paperclip did not authorize this tool for the run"),
-                    }))?;
-                    return Err(LocalRunnerError::invalid(format!(
-                        "Codex requested unauthorized tool {}",
-                        bounded_method(&operation_id)
-                    )));
+                    return self.reject_unauthorized_tool_request(rpc_id, &operation_id);
                 }
                 let input = params.get("arguments").cloned().unwrap_or(Value::Null);
                 let input_bytes = serde_json::to_vec(&input)
@@ -5115,6 +5142,150 @@ done
             }
         }
         provider
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unauthorized_dynamic_tool_call_returns_tool_error_and_keeps_session_alive() {
+        let mut provider = completion_tail_provider();
+        provider.active_provider_turn_id = Some("turn-1".to_owned());
+        provider
+            .authorized_tool_ids
+            .insert("get_task_context".to_owned());
+
+        let unauthorized = json!({
+            "id": "tool-req-unauth-1",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-1",
+                "callId": "call-unauth-1",
+                "tool": "app_mcp_example__stale_tool_0001",
+                "arguments": {}
+            }
+        });
+        let authorized = json!({
+            "id": "tool-req-auth-1",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-1",
+                "callId": "call-auth-1",
+                "tool": "get_task_context",
+                "arguments": {}
+            }
+        });
+        for message in [&unauthorized, &authorized] {
+            provider.pending_message_bytes += json_size(message, "fixture").unwrap();
+            provider
+                .pending_messages
+                .push_back(BufferedProviderMessage {
+                    value: message.clone(),
+                    trace_frame_id: None,
+                });
+        }
+
+        let first = provider
+            .poll()
+            .expect("unauthorized dynamic tool call must not crash CodexProvider");
+        match first {
+            Some(CodexProviderEvent::Notification { method, params }) => {
+                assert_eq!(method, "warning");
+                assert_eq!(params["providerMethod"], "item/tool/call");
+                assert_eq!(params["operationId"], "app_mcp_example__stale_tool_0001");
+                assert!(params["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("unauthorized tool")));
+            }
+            other => panic!("expected warning notification, got {other:?}"),
+        }
+        assert!(provider.pending_tool_requests.is_empty());
+        assert_eq!(provider.active_provider_turn_id(), Some("turn-1"));
+
+        let second = provider
+            .poll()
+            .expect("session stays alive for subsequent authorized tool call");
+        match second {
+            Some(CodexProviderEvent::ToolCall {
+                call_id,
+                operation_id,
+                ..
+            }) => {
+                assert_eq!(call_id, "call-auth-1");
+                assert_eq!(operation_id, "get_task_context");
+            }
+            other => panic!("expected authorized ToolCall, got {other:?}"),
+        }
+        provider.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unauthorized_dynamic_tool_call_diagnostics_are_bounded_per_turn() {
+        let mut provider = completion_tail_provider();
+        provider.active_provider_turn_id = Some("turn-1".to_owned());
+
+        for index in 0..35 {
+            let message = json!({
+                "id": format!("tool-req-unauth-{index}"),
+                "method": "item/tool/call",
+                "params": {
+                    "threadId": "reader-tail-thread",
+                    "turnId": "turn-1",
+                    "callId": format!("call-unauth-{index}"),
+                    "tool": "app_mcp_example__stale_tool_0001",
+                    "arguments": {}
+                }
+            });
+            provider.pending_message_bytes += json_size(&message, "fixture").unwrap();
+            provider
+                .pending_messages
+                .push_back(BufferedProviderMessage {
+                    value: message,
+                    trace_frame_id: None,
+                });
+        }
+
+        let mut warning_count = 0;
+        for _ in 0..35 {
+            match provider
+                .poll()
+                .expect("repeated unauthorized tool calls must not crash provider")
+            {
+                Some(CodexProviderEvent::Notification { method, .. }) if method == "warning" => {
+                    warning_count += 1;
+                }
+                None => {}
+                other => panic!("unexpected event for unauthorized tool call: {other:?}"),
+            }
+        }
+        assert_eq!(warning_count, 32);
+        assert!(provider.pending_tool_requests.is_empty());
+
+        provider.accept_replacement_turn("turn-2".to_owned(), [7; 16]);
+        let next_turn_unauth = json!({
+            "id": "tool-req-unauth-next",
+            "method": "item/tool/call",
+            "params": {
+                "threadId": "reader-tail-thread",
+                "turnId": "turn-2",
+                "callId": "call-unauth-next",
+                "tool": "app_mcp_example__stale_tool_0001",
+                "arguments": {}
+            }
+        });
+        provider.pending_message_bytes += json_size(&next_turn_unauth, "fixture").unwrap();
+        provider
+            .pending_messages
+            .push_back(BufferedProviderMessage {
+                value: next_turn_unauth,
+                trace_frame_id: None,
+            });
+        assert!(matches!(
+            provider.poll().expect("new turn unauthorized call stays alive"),
+            Some(CodexProviderEvent::Notification { method, .. }) if method == "warning"
+        ));
+        provider.shutdown().unwrap();
     }
 
     #[cfg(unix)]

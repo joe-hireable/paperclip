@@ -1,5 +1,10 @@
 #!/usr/bin/env node
-import { classifyClaudeStatusBanner } from "../drivers/acpx/claude-status-banners.js";
+import {
+  classifyClaudeStatusBanner,
+  CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE,
+  createClaudeCompactionLoopGuard,
+  isClaudeContextWindowExhaustedText,
+} from "../drivers/acpx/claude-status-banners.js";
 import { resolveGrokDisableWebSearch } from "../drivers/acpx/grok-web-search.js";
 import { toolFileChangesFromAcpContent, workspaceRootsFor, type ToolFileChange } from "../tool-file-changes.js";
 import { redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
@@ -679,6 +684,70 @@ async function dispatch(
 /** Turns whose native plan approval was declined after capturing the proposal. */
 const planProposalTurns = new Set<string>();
 
+function observeSidecarCompactionEvent(
+  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
+  event: AcpRuntimeEvent,
+  cancelTurn: (reason: string) => void,
+  state: { interrupted: boolean },
+): void {
+  if (!guard) return;
+  if (event.type === "tool_call") {
+    guard.observeProgress();
+    return;
+  }
+  if (event.type === "text_delta" && event.stream !== "thought") {
+    const banner = classifyClaudeStatusBanner(
+      event.text,
+      typeof event.messageId === "string" && event.messageId ? event.messageId : null,
+    );
+    if (banner) {
+      const trip = guard.observeBanner(banner);
+      if (trip && !state.interrupted) {
+        state.interrupted = true;
+        cancelTurn(trip.code);
+      }
+    } else if (event.text.trim().length > 0) {
+      guard.observeProgress();
+    }
+  }
+}
+
+function applySidecarCompactionTerminal(
+  terminal: Record<string, unknown>,
+  guard: ReturnType<typeof createClaudeCompactionLoopGuard> | null,
+  agent: string | undefined,
+  sessionFailure?: AcpxTerminalSessionFailure,
+): Record<string, unknown> {
+  if (guard?.tripped) {
+    return {
+      status: "failed",
+      error: {
+        code: guard.tripped.code,
+        message: guard.tripped.message,
+        retryable: false,
+      },
+    };
+  }
+  if (agent === "claude" && terminal.status === "failed") {
+    const err = record(terminal.error);
+    const haystack = [
+      text(err.message),
+      text(record(err.providerFailure).message),
+      sessionFailure?.title,
+      sessionFailure?.details,
+    ]
+      .filter((part): part is string => typeof part === "string" && part.length > 0)
+      .join("\n");
+    if (haystack && isClaudeContextWindowExhaustedText(haystack)) {
+      return {
+        ...terminal,
+        error: { ...err, code: CONTEXT_WINDOW_EXHAUSTED_ERROR_CODE, retryable: false },
+      };
+    }
+  }
+  return terminal;
+}
+
 async function pumpTurn(
   currentTurnId: string,
   runtimeTurn: AcpxRuntimeTurn,
@@ -690,6 +759,8 @@ async function pumpTurn(
   sessionFailure: { value?: AcpxTerminalSessionFailure } = {},
 ): Promise<void> {
   let terminal: Record<string, unknown>;
+  const compactionGuard = openParams?.agent === "claude" ? createClaudeCompactionLoopGuard() : null;
+  const compactionState = { interrupted: false };
   try {
     // ACP tool updates are deltas. Preserve the opening event's identity and
     // display metadata for later progress/completion frames before they cross
@@ -706,6 +777,12 @@ async function pumpTurn(
       ? createClaudeSubagentLineageTracker<AcpRuntimeEventShape>((id) => stableProviderIdentity(id, "tool"))
       : null;
     for await (const event of runtimeTurn.events) {
+      observeSidecarCompactionEvent(
+        compactionGuard,
+        event,
+        (reason) => { void activeHost.interruptActiveTurn(reason).catch(() => undefined); },
+        compactionState,
+      );
       toolEvidence?.tool(event);
       // Claude hook lifecycle rides on session_info_update `_meta`; publish it
       // as schema-validated display activity rather than a raw status event.
@@ -787,10 +864,10 @@ async function pumpTurn(
         ...(openParams ? { providerFailure: acpxProviderFailure(error, openParams.agent, "turn", process.env, false, sessionFailure.value) ?? undefined } : {}),
       },
     };
-  } finally {
-    rejectTurnWaiters(currentTurnId, "ACPX turn became terminal");
-    if (turnId === currentTurnId) turnId = null;
   }
+  terminal = applySidecarCompactionTerminal(terminal, compactionGuard, openParams?.agent, sessionFailure.value);
+  rejectTurnWaiters(currentTurnId, "ACPX turn became terminal");
+  if (turnId === currentTurnId) turnId = null;
   // Declining Claude's native plan approval interrupts its turn. The captured
   // proposal is this turn's deliverable, so the turn completes normally.
   if (planProposalTurns.delete(currentTurnId) && terminal.status === "cancelled") {

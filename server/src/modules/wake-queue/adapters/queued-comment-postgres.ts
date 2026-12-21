@@ -20,6 +20,7 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../services/issue-queued-comment-queue.js";
 import { logActivity as persistActivityLogRow, type ActivityPublication } from "../../../services/activity-log.js";
+import { retryTransientLockContention } from "../../../services/transient-lock-contention.js";
 import { decideQueuedCommentWakeLookup } from "../domain/policy.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
@@ -231,7 +232,7 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
 export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQueuePostgresAdapterDeps): QueuedCommentIssueLockWriter {
   return {
     async withLockedQueue(input, fn) {
-      return db.transaction(async (rawTx) => {
+      return retryTransientLockContention(() => db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as Db;
         const companyId = input.issue.companyId;
 
@@ -331,7 +332,7 @@ export function createQueuedCommentIssueLockWriter(db: Db, deps: QueuedCommentQu
 
         const locked: LockedQueuedCommentState = { wake, state, queueRun, activeRun, queue };
         return fn(locked, transaction);
-      });
+      }));
     },
   };
 }
