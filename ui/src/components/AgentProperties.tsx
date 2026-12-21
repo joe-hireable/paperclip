@@ -1,9 +1,11 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { AgentIdentity } from "@/components/AgentIdentity";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@/lib/router";
 import { AGENT_ROLE_LABELS, type Agent, type AgentRuntimeState } from "@paperclipai/shared";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
-import { getAdapterLabel } from "../adapters/adapter-display-registry";
+import { agentDisplayAdapterType, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { queryKeys } from "../lib/queryKeys";
 import { AgentStatusBadge } from "./StatusBadge";
 import { Identity } from "./Identity";
@@ -46,7 +48,7 @@ export function AgentProperties({ agent, runtimeState }: AgentPropertiesProps) {
         </PropertyRow>
         {lastErrorIsActive && agent.errorReason && (
           <PropertyRow label="Error reason">
-            <span className="text-xs text-red-600 dark:text-red-400 break-words min-w-0">
+            <span className={uiStyle("text-xs text-red-600 dark:text-red-400 break-words min-w-0", "text-xs text-destructive break-words min-w-0")}>
               {agent.errorReason}
             </span>
           </PropertyRow>
@@ -60,7 +62,7 @@ export function AgentProperties({ agent, runtimeState }: AgentPropertiesProps) {
           </PropertyRow>
         )}
         <PropertyRow label="Adapter">
-          <span className="text-sm font-mono">{getAdapterLabel(agent.adapterType)}</span>
+          <span className="text-sm font-mono">{getAdapterLabel(agentDisplayAdapterType(agent))}</span>
         </PropertyRow>
       </div>
 
@@ -79,7 +81,7 @@ export function AgentProperties({ agent, runtimeState }: AgentPropertiesProps) {
             <span
               className={
                 lastErrorIsActive
-                  ? "text-xs text-red-600 dark:text-red-400 break-words min-w-0"
+                  ? uiStyle("text-xs text-red-600 dark:text-red-400 break-words min-w-0", "text-xs text-destructive break-words min-w-0")
                   : "text-xs text-muted-foreground break-words min-w-0"
               }
             >
@@ -96,7 +98,7 @@ export function AgentProperties({ agent, runtimeState }: AgentPropertiesProps) {
           <PropertyRow label="Reports To">
             {reportsToAgent ? (
               <Link to={agentUrl(reportsToAgent)} className="hover:underline">
-                <Identity name={reportsToAgent.name} size="sm" />
+                <AgentIdentity agent={reportsToAgent} size="sm" />
               </Link>
             ) : (
               <span className="text-sm font-mono">{agent.reportsTo.slice(0, 8)}</span>

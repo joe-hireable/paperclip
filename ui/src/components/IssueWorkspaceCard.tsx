@@ -1,9 +1,11 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/lib/router";
 import type { Issue, ExecutionWorkspace } from "@paperclipai/shared";
 import { useQuery } from "@tanstack/react-query";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
-import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -74,7 +76,7 @@ function CopyableInline({ value, label, mono }: { value: string; label?: string;
         title={copied ? "Copied!" : "Copy"}
         aria-label={copied ? "Copied to clipboard" : `Copy ${label ?? "value"}`}
       >
-        {copied ? <Check className="h-3 w-3 text-green-500" /> : <Copy className="h-3 w-3" />}
+        {copied ? <Check className={uiStyle("h-3 w-3 text-green-500", "h-3 w-3 text-success")} /> : <Copy className="h-3 w-3" />}
       </button>
     </span>
   );
@@ -131,9 +133,9 @@ function workspaceDetailLink(input: {
 
 function statusBadge(status: string) {
   const colors: Record<string, string> = {
-    active: "bg-green-500/15 text-green-700 dark:text-green-400",
+    active: uiStyle("bg-green-500/15 text-green-700 dark:text-green-400", "bg-success-surface text-success"),
     idle: "bg-muted text-muted-foreground",
-    in_review: "bg-blue-500/15 text-blue-700 dark:text-blue-400",
+    in_review: uiStyle("bg-blue-500/15 text-blue-700 dark:text-blue-400", "bg-info-surface text-info"),
     archived: "bg-muted text-muted-foreground",
   };
   return (
@@ -168,7 +170,6 @@ interface IssueWorkspaceCardProps {
     executionWorkspacePolicy?: {
       enabled?: boolean;
       defaultMode?: string | null;
-      defaultProjectWorkspaceId?: string | null;
       environmentId?: string | null;
     } | null;
     workspaces?: Array<{ id: string; isPrimary: boolean }>;
@@ -193,6 +194,7 @@ export function IssueWorkspaceCard({
   onBrowseFiles,
   onOpenFileByPath,
 }: IssueWorkspaceCardProps) {
+  const { visible: workspaceIsolationControlsVisible } = useWorkspaceIsolationControls();
   const { selectedCompanyId } = useCompany();
   const companyId = issue.companyId ?? selectedCompanyId;
   const [editing, setEditing] = useState(initialEditing);
@@ -214,11 +216,9 @@ export function IssueWorkspaceCard({
     && Boolean(project?.executionWorkspacePolicy?.enabled);
 
   const workspace = issue.currentExecutionWorkspace as ExecutionWorkspace | null | undefined;
-  const { data: environments } = useQuery({
-    queryKey: queryKeys.environments.list(companyId!),
-    queryFn: () => environmentsApi.list(companyId!),
-    enabled: Boolean(companyId) && environmentsEnabled,
-  });
+  const { data: environments } = useQuery(
+    companyEnvironmentsQuery(companyId, { enabled: environmentsEnabled }),
+  );
 
   const {
     data: reusableExecutionWorkspaces,
@@ -236,7 +236,7 @@ export function IssueWorkspaceCard({
         projectWorkspaceId: issue.projectWorkspaceId ?? undefined,
         reuseEligible: true,
       }),
-    enabled: Boolean(companyId) && Boolean(issue.projectId) && editing,
+    enabled: Boolean(companyId) && Boolean(issue.projectId) && editing && workspaceIsolationControlsVisible,
   });
 
   const selectableReusableWorkspaces = reusableExecutionWorkspaces ?? [];
@@ -251,15 +251,11 @@ export function IssueWorkspaceCard({
 
   const [draftSelection, setDraftSelection] = useState(currentSelection);
   const [draftExecutionWorkspaceId, setDraftExecutionWorkspaceId] = useState(issue.executionWorkspaceId ?? "");
-  const projectEnvironmentId = environmentsEnabled
-    ? project?.executionWorkspacePolicy?.environmentId ?? null
-    : null;
   const currentReusableEnvironmentId = selectedReusableExecutionWorkspace?.config?.environmentId ?? null;
   const currentEnvironmentId = environmentsEnabled
     ? (
         (currentSelection === "reuse_existing" && currentReusableEnvironmentId)
         ?? workspace?.config?.environmentId
-        ?? projectEnvironmentId
       )
     : null;
   const currentEnvironment =
@@ -306,15 +302,15 @@ export function IssueWorkspaceCard({
   ]);
 
   useEffect(() => {
-    if (!onDraftChange) return;
+    if (!onDraftChange || !workspaceIsolationControlsVisible) return;
     onDraftChange(buildWorkspaceDraftUpdate(), {
       canSave: canSaveWorkspaceConfig,
       workspaceBranchName: draftWorkspaceBranchName,
     });
-  }, [buildWorkspaceDraftUpdate, canSaveWorkspaceConfig, draftWorkspaceBranchName, onDraftChange]);
+  }, [buildWorkspaceDraftUpdate, canSaveWorkspaceConfig, draftWorkspaceBranchName, onDraftChange, workspaceIsolationControlsVisible]);
 
   const handleSave = useCallback(() => {
-    if (!canSaveWorkspaceConfig) return;
+    if (!canSaveWorkspaceConfig || !workspaceIsolationControlsVisible) return;
     const update = buildWorkspaceDraftUpdate();
     if (!update) return;
     onUpdate(update);
@@ -322,6 +318,7 @@ export function IssueWorkspaceCard({
   }, [
     buildWorkspaceDraftUpdate,
     canSaveWorkspaceConfig,
+    workspaceIsolationControlsVisible,
     onUpdate,
   ]);
 
@@ -333,7 +330,7 @@ export function IssueWorkspaceCard({
 
   if (!policyEnabled || !project) return null;
 
-  const showEditingControls = livePreview || editing;
+  const showEditingControls = workspaceIsolationControlsVisible && (livePreview || editing);
 
   return (
     <div className="rounded-lg border border-border p-3 space-y-2">
@@ -346,37 +343,39 @@ export function IssueWorkspaceCard({
             : configuredWorkspaceLabel(currentSelection, selectedReusableExecutionWorkspace)}
           {workspace ? statusBadge(workspace.status) : statusBadge("idle")}
         </div>
-        <div className="flex items-center gap-1">
-          {showEditingControls ? (
-            <>
+        {workspaceIsolationControlsVisible && (
+          <div className="flex items-center gap-1">
+            {showEditingControls ? (
+              <>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 px-2 text-xs text-muted-foreground"
+                  onClick={handleCancel}
+                >
+                  <X className="h-3 w-3 mr-1" />Cancel
+                </Button>
+                <Button
+                  size="sm"
+                  className="h-6 px-2 text-xs"
+                  onClick={handleSave}
+                  disabled={!canSaveWorkspaceConfig}
+                >
+                  Save
+                </Button>
+              </>
+            ) : (
               <Button
                 variant="ghost"
                 size="sm"
                 className="h-6 px-2 text-xs text-muted-foreground"
-                onClick={handleCancel}
+                onClick={() => setEditing(true)}
               >
-                <X className="h-3 w-3 mr-1" />Cancel
+                <Pencil className="h-3 w-3 mr-1" />Edit
               </Button>
-              <Button
-                size="sm"
-                className="h-6 px-2 text-xs"
-                onClick={handleSave}
-                disabled={!canSaveWorkspaceConfig}
-              >
-                Save
-              </Button>
-            </>
-          ) : (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-6 px-2 text-xs text-muted-foreground"
-              onClick={() => setEditing(true)}
-            >
-              <Pencil className="h-3 w-3 mr-1" />Edit
-            </Button>
-          )}
-        </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Read-only info */}
@@ -405,8 +404,6 @@ export function IssueWorkspaceCard({
               Environment: <span className="text-foreground">{currentEnvironment?.name ?? currentEnvironmentId}</span>
               {currentSelection === "reuse_existing" && currentReusableEnvironmentId === currentEnvironmentId
                 ? " · reused workspace"
-                : !issue.executionWorkspaceSettings?.environmentId && projectEnvironmentId === currentEnvironmentId
-                ? " · project default"
                 : null}
             </div>
           )}
@@ -448,10 +445,10 @@ export function IssueWorkspaceCard({
       )}
 
       {/* Editing controls */}
-      {editing && (
+      {editing && workspaceIsolationControlsVisible && (
         <div className="space-y-2 pt-1">
           <select
-            className="w-full rounded border border-border bg-transparent px-2 py-1.5 text-xs outline-none"
+            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1.5 text-xs outline-none", "field-outline bg-transparent px-2 py-1.5 text-xs")}`}
             value={draftSelection}
             onChange={(e) => {
               const nextMode = e.target.value as typeof draftSelection;

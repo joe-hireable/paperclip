@@ -1,3 +1,5 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { configFieldsForSection } from "../config-sections";
 import { useEffect, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import type { AdapterConfigFieldsProps } from "../types";
@@ -12,7 +14,7 @@ import {
 } from "../runtime-json-fields";
 
 const inputClass =
-  "w-full rounded-md border border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40";
+  `w-full rounded-md border ${uiStyle("border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40", "field-outline px-2.5 py-1.5 bg-transparent text-sm font-mono")}`;
 
 function HeadersJsonTextarea({
   isCreate,
@@ -101,6 +103,7 @@ function parseScopes(value: unknown): string {
 }
 
 export function OpenClawGatewayConfigFields({
+  section,
   isCreate,
   values,
   set,
@@ -140,7 +143,7 @@ export function OpenClawGatewayConfigFields({
     String(config.sessionKeyStrategy ?? "fixed"),
   );
 
-  return (
+  return configFieldsForSection(section, (
     <>
       <Field label="Gateway URL" hint={help.webhookUrl}>
         <DraftInput
@@ -325,7 +328,7 @@ export function OpenClawGatewayConfigFields({
         />
       </Field>
 
-      <Field label="Timeout (seconds)">
+      <Field configSection="runPolicy" label="Timeout (seconds)">
         <DraftInput
           value={
             isCreate
@@ -384,7 +387,7 @@ export function OpenClawGatewayConfigFields({
         </Field>
       )}
 
-      <Field label="Wait timeout (ms)">
+      <Field configSection="runPolicy" label="Wait timeout (ms)">
         <DraftInput
           value={
             isCreate
@@ -453,5 +456,5 @@ export function OpenClawGatewayConfigFields({
         </div>
       </Field>
     </>
-  );
+  ));
 }

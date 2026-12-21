@@ -6,6 +6,9 @@ import type {
 import type { NativeRunEvent, NativeRunResult } from "../contracts/types.js";
 import type { PersistedNativeSession } from "../contracts/native-session-backend.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
+import type { CapabilitySchemaBlock } from "../protocol-actions/finish-task-payload.js";
+
+export type { CapabilitySchemaBlock } from "../protocol-actions/finish-task-payload.js";
 
 export type CapabilityJsonPrimitive = string | number | boolean | null;
 export type CapabilityJsonValue =
@@ -40,6 +43,7 @@ export interface CapabilityFixtureActor {
 }
 
 export interface CapabilityFixtureTask {
+  statusVersion?: number;
   id: string;
   companyId: string;
   identifier: string;
@@ -48,6 +52,10 @@ export interface CapabilityFixtureTask {
   status: CapabilityTaskStatus;
   priority: "critical" | "high" | "medium" | "low";
   workMode: "standard" | "ask" | "planning" | "skill_test";
+  resultSchemaRef?: string | null;
+  resultSchema?: Record<string, CapabilityJsonValue> | null;
+  schemas?: Record<string, Record<string, CapabilityJsonValue>>;
+  schemaBlocks?: CapabilitySchemaBlock[];
   parentId: string | null;
   assigneeActorId: string | null;
   checkoutRunId: string | null;
@@ -61,6 +69,7 @@ export interface CapabilityFixtureComment {
   taskId: string;
   authorActorId: string | null;
   body: string;
+  schemaBlocks?: CapabilitySchemaBlock[];
   createdAt: string;
 }
 
@@ -315,6 +324,8 @@ export interface CapabilityFixtureState {
   outOfScopeTaskIds: string[];
   comments: CapabilityFixtureComment[];
   documents: CapabilityFixtureDocument[];
+  skills?: Array<{ id: string; companyId: string; name: string; slug: string; description: string; markdown: string; versionId: string }>;
+
   interactions: CapabilityFixtureInteraction[];
   approvals: CapabilityFixtureApproval[];
   artifacts: CapabilityFixtureArtifact[];
@@ -355,6 +366,8 @@ interface CapabilityBaseCommand {
 }
 
 export type CapabilitySemanticCommand =
+  | (CapabilityBaseCommand & { kind: "create_skill"; name: string; slug?: string; description: string; markdown: string })
+  | (CapabilityBaseCommand & { kind: "update_skill"; skillId: string; markdown: string; expectedVersionId: string })
   | (CapabilityBaseCommand & { kind: "report_progress"; body: string })
   | (CapabilityBaseCommand & {
       kind: "write_document";
@@ -388,9 +401,11 @@ export type CapabilitySemanticCommand =
       contentRef: string;
       title: string;
     })
+  | (CapabilityBaseCommand & { kind: "reassign_task"; targetTaskId: string; assigneeActorId: string; expectedAssigneeActorId: string | null; expectedStatusVersion: number; reason: string })
   | (CapabilityBaseCommand & { kind: "set_dependencies"; blockedByTaskIds: string[] })
   | (CapabilityBaseCommand & {
       kind: "create_task";
+      status?: "backlog" | "todo";
       title: string;
       description?: string | null;
       assigneeActorId?: string | null;
@@ -420,7 +435,12 @@ export type CapabilitySemanticCommand =
       url?: string | null;
     })
   | (CapabilityBaseCommand & { kind: "record_budget_usage"; cents: number })
-  | (CapabilityBaseCommand & { kind: "finish_task"; summary: string })
+  | (CapabilityBaseCommand & {
+      kind: "finish_task";
+      summary: string;
+      output?: Record<string, CapabilityJsonValue>;
+      schemaBlocks?: CapabilitySchemaBlock[];
+    })
   | (CapabilityBaseCommand & {
       kind: "block_task";
       reason: string;
@@ -472,12 +492,15 @@ export type CapabilityCommandOutcome =
  * bypass these checks.
  */
 export const CAPABILITY_COMMAND_REQUIRED_CLAIMS = {
+  create_skill: [],
+  update_skill: [],
   report_progress: [],
   write_document: [],
   request_human_input: [],
   resolve_human_input: ["control_plane:interactions"],
   register_deliverable: [],
   set_dependencies: ["dependencies:write"],
+  reassign_task: ["delegation:tasks:assign"],
   create_task: ["delegation:tasks:create"],
   request_approval: ["governance:approvals:request"],
   decide_approval: ["governance:approvals:decide"],
@@ -521,6 +544,7 @@ export interface CapabilityFixtureSeed {
   outOfScopeTaskIds?: string[];
   comments?: CapabilityFixtureComment[];
   documents?: CapabilityFixtureDocument[];
+  skills?: CapabilityFixtureState["skills"];
   interactions?: CapabilityFixtureInteraction[];
   approvals?: CapabilityFixtureApproval[];
   artifacts?: CapabilityFixtureArtifact[];
@@ -596,10 +620,11 @@ export function createCapabilityFixtureState(seed: CapabilityFixtureSeed = {}): 
     activeRunId: null,
     company,
     actors: structuredClone(actors),
-    tasks: structuredClone(tasks),
+    tasks: structuredClone(tasks).map(task => ({ ...task, statusVersion: task.statusVersion ?? 0 })),
     outOfScopeTaskIds: structuredClone(seed.outOfScopeTaskIds ?? []),
     comments: structuredClone(seed.comments ?? []),
     documents: structuredClone(seed.documents ?? []),
+    ...(seed.skills ? { skills: structuredClone(seed.skills) } : {}),
     interactions: structuredClone(seed.interactions ?? []),
     approvals: structuredClone(seed.approvals ?? []),
     artifacts: structuredClone(seed.artifacts ?? []),

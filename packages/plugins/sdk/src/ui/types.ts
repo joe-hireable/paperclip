@@ -16,6 +16,7 @@
 
 import type {
   AnchorHTMLAttributes,
+  ReactNode,
   MouseEvent as ReactMouseEvent,
 } from "react";
 import type {
@@ -268,6 +269,154 @@ export interface PluginDetailTabProps {
     entityId: string;
     entityType: string;
   };
+}
+
+/** A single installed contribution replaces the organization menu. The host
+ * reserves the trigger while loading and uses its built-in menu when absent,
+ * ambiguous, or on render failure.
+ * These values/callbacks are presentation context, never authorization. */
+export interface PluginOrganizationSwitcherProps {
+  organizationSwitcher: {
+    /** Host-local company branding, not an external account/organization label.
+     * Plugins resolve external organization identity at their owning service. */
+    currentCompany: { name: string; logoUrl: string | null } | null;
+    collapsed: boolean;
+    open: boolean;
+    onOpenChange(open: boolean): void;
+    /** Close mobile navigation before leaving the current organization. */
+    onNavigate(): void;
+    /** Host-owned logout preserves its session/cache invalidation behavior. */
+    onSignOut(): void;
+    signingOut: boolean;
+    renderIcon(name: string, logoUrl: string | null, inMenu: boolean): ReactNode;
+  };
+}
+
+/**
+ * Props passed to a plugin action rendered in the Organization Members page
+ * header (e.g., an external workspace invitation action).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginCompanyMembersHeaderActionProps {
+  context: PluginHostContext;
+}
+
+/**
+ * Props passed to a plugin icon/action rendered in the sidebar footer beside
+ * the account menu trigger (e.g., a feedback or channel launcher).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarFooterActionProps {
+  context: PluginHostContext;
+  sidebarFooterAction: {
+    variant: "sidebar" | "production";
+  };
+}
+
+/**
+ * Props passed to a plugin menu action rendered inside the sidebar account
+ * popover menu (e.g., an external workspace invitation link).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuActionProps {
+  context: PluginHostContext;
+  sidebarAccountMenuAction: {
+    variant: "compact" | "production";
+    onNavigate(): void;
+  };
+}
+
+/**
+ * Props passed to a plugin metadata element rendered inside the sidebar
+ * account popover header beneath the user's name and email (e.g., a build
+ * or deployment badge).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuHeaderMetaProps {
+  context: PluginHostContext;
+  sidebarAccountMenuHeaderMeta: {
+    menuOpen: boolean;
+  };
+}
+
+/**
+ * Props passed to a plugin component that provides a chat channel setup flow
+ * inside the chat endpoint setup wizard.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginChatSetupMethodProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic channel setup state and callbacks provided by the host wizard. */
+  chatSetupMethod: {
+    /** Chat channel identifier (e.g. `"slack"`). */
+    channel: string;
+    /** Setup method requested by the host (e.g. `"managed"`). */
+    method: string;
+    /** Active company ID for the chat endpoint, if any. */
+    companyId: string | null;
+    /** Chat endpoint currently being configured. */
+    endpoint: {
+      id: string;
+      companyId: string;
+      provider: string;
+      status: string;
+      assignedAgentId: string;
+      assignedAgentName: string;
+      setup?: Record<string, unknown>;
+    };
+    /** Optional assigned agent display metadata. */
+    agent?: {
+      id?: string;
+      name?: string;
+      avatarUrl?: string | null;
+    } | null;
+    /** Whether continuing setup is currently disabled by host validation. */
+    disabled: boolean;
+    /** Whether the setup step may auto-start initial authorization when eligible. */
+    autoStart?: boolean;
+    /** Whether this flow is reconnecting an existing endpoint. */
+    reconnect?: boolean;
+    /** Persist any pending host-side setup details before provisioning. */
+    saveDetails(): Promise<void>;
+    /** Notify the host with an updated chat endpoint snapshot. */
+    onSaved(endpoint: unknown): void;
+    /** Report whether an asynchronous setup operation is in progress. */
+    onBusy(busy: boolean): void;
+    /** Exit setup after saving progress. */
+    onSaveExit(): void;
+    /** Optional callback invoked when the channel connection finishes. */
+    onConnected?: () => void;
+    /** Optional callback invoked to navigate back in the setup flow. */
+    onBack?: () => void;
+  };
+}
+
+/**
+ * Mapping of typed UI extension slot names to their React component prop shapes.
+ */
+export interface PluginSlotComponentPropsMap {
+  page: PluginPageProps;
+  companySettingsPage: PluginCompanySettingsPageProps;
+  dashboardWidget: PluginWidgetProps;
+  detailTab: PluginDetailTabProps;
+  sidebar: PluginSidebarProps;
+  routeSidebar: PluginRouteSidebarProps;
+  projectSidebarItem: PluginProjectSidebarItemProps;
+  organizationSwitcher: PluginOrganizationSwitcherProps;
+  companyMembersHeaderAction: PluginCompanyMembersHeaderActionProps;
+  sidebarFooterAction: PluginSidebarFooterActionProps;
+  sidebarAccountMenuAction: PluginSidebarAccountMenuActionProps;
+  sidebarAccountMenuHeaderMeta: PluginSidebarAccountMenuHeaderMetaProps;
+  chatSetupMethod: PluginChatSetupMethodProps;
+  commentAnnotation: PluginCommentAnnotationProps;
+  commentContextMenuItem: PluginCommentContextMenuItemProps;
+  settingsPage: PluginSettingsPageProps;
 }
 
 /**

@@ -1,3 +1,7 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { connectionRemovalToast, GOOGLE_CONTENT_DELETION_NOTICE } from "@/features/connections/googleAccessRemoval";
+import { useAuthorizationWindow } from "@/hooks/useAuthorizationWindow";
+import { isGoogleWorkspaceConnectionConfig, isRetiredComposioConnection, RETIRED_COMPOSIO_MESSAGE } from "@paperclipai/shared";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AppWindow, Cloud, Loader2, ShieldAlert, ShieldCheck, ShieldQuestion, Trash2 } from "lucide-react";
@@ -17,6 +21,7 @@ import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { toolsApi } from "@/api/tools";
 import { accessApi } from "@/api/access";
+import { useQueryView } from "@/components/QueryView";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import {
   AlertDialog,
@@ -33,8 +38,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { timeAgo } from "@/lib/timeAgo";
 import { AppLogo } from "./AppLogo";
-import { ConnectionProvenanceChip } from "./ComposioProvenanceChip";
-import { composioChildParentConnectionId } from "./composio-services";
+import { ConnectionProvenanceChip } from "./ConnectionProvenanceChip";
 import {
   appApplicationSourceSlug,
   appDefinitionDarkLogoUrl,
@@ -44,20 +48,22 @@ import {
   type AppGalleryDisplayEntry,
 } from "./app-definition-display";
 import { useReviewCount } from "./useReviewCount";
-import { connectionNameForCredentialPolicy, connectionTypeLabel } from "./connection-identity";
+import { connectionNameForCredentialPolicy, connectionTypeLabel, isConnectionAvailableToAgents } from "./connection-identity";
 import {
   ConnectionOwnerIdentity,
   connectionDisplayNameForOwner,
   connectionOwnerProfile,
   type ConnectionOwnerProfile,
 } from "./connection-owner";
+import { describeError } from "@/api/errors";
+import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
 const BROWSE_HREF = "/apps";
 
 type StatusFilter = "all" | "attention";
 
 type AppStatus = {
-  label: "Healthy" | "Needs attention" | "Paused" | "Not connected";
+  label: "Healthy" | "Needs attention" | "Setup incomplete" | "Paused" | "Not connected" | "Retired";
   tone: "connected" | "attention" | "paused" | "not_connected";
 };
 
@@ -81,8 +87,15 @@ type AppRow = {
  * pill's `attention` tone and the row highlight are now the *same* predicate.
  */
 function statusFor(application: ToolApplication, connections: ToolConnection[]): AppStatus {
+  if (connections.some(isRetiredComposioConnection)) return { label: "Retired", tone: "attention" };
   if (connections.length === 0) {
     return { label: "Not connected", tone: "not_connected" };
+  }
+  if (connections.every((connection) => connection.status === "draft" && (connection.firstSignInPending === true || connection.authKind !== "oauth"))) {
+    return { label: "Setup incomplete", tone: "attention" };
+  }
+  if (connections.every((connection) => connection.status === "draft")) {
+    return { label: "Needs attention", tone: "attention" };
   }
   if (
     application.status === "disabled" ||
@@ -103,8 +116,8 @@ function rowNeedsAttention(row: AppRow): boolean {
 }
 
 const STATUS_CLASS: Record<AppStatus["tone"], string> = {
-  connected: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-  attention: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  connected: uiStyle("border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300", "border-success/30 bg-success-surface text-success"),
+  attention: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300", "border-warning/30 bg-warning-surface text-warning"),
   paused: "border-border bg-muted text-muted-foreground",
   not_connected: "border-border bg-background text-muted-foreground",
 };
@@ -121,12 +134,12 @@ export function Connections() {
     id: string;
     appName: string;
     remainingConnectionCount: number;
-    childConnectionCount: number;
+    googleWorkspace: boolean;
   } | null>(null);
 
   useEffect(() => {
     setBreadcrumbs([
-      { label: "Connectors", href: "/apps" },
+      { label: "Plugins", href: "/apps" },
       { label: "Connections" },
     ]);
     return () => setBreadcrumbs([]);
@@ -160,17 +173,25 @@ export function Connections() {
   const connectorEnrollmentQuery = useQuery({
     queryKey: ["cloud-connector", "enrollment"],
     queryFn: () => toolsApi.getCloudConnectorEnrollment(),
+    // An unanswered Cloud check is a successful response, so query retries do
+    // not run; check again on a timer until Cloud answers.
+    refetchInterval: (query) => query.state.data?.status === "unreachable" ? CLOUD_RECHECK_INTERVAL_MS : false,
   });
+  const authorization = useAuthorizationWindow();
+  const galleryView = useQueryView(galleryQuery);
+  const applicationsView = useQueryView(applicationsQuery);
+  const connectionsView = useQueryView(connectionsQuery);
+  const connectorEnrollmentView = useQueryView(connectorEnrollmentQuery);
   const startConnectorEnrollment = useMutation({
     mutationFn: () => toolsApi.startCloudConnectorEnrollment(selectedCompanyId!, selectedCompany?.name),
-    onSuccess: (status) => {
-      if (status.verificationUrl) window.location.assign(status.verificationUrl);
+    onSuccess: async (status) => {
+      if (status.verificationUrl) await authorization.open(status.verificationUrl);
+      else authorization.cancel();
     },
-    onError: (error) => pushToast({
-      title: "Couldn’t reach Paperclip Cloud",
-      body: error instanceof Error ? error.message : "Try again in a moment.",
-      tone: "error",
-    }),
+    onError: (error) => {
+      authorization.cancel();
+      pushToast({ title: "Couldn’t reach Paperclip Cloud", body: describeError(error).body, tone: "error" });
+    },
   });
 
   const deleteConnection = useMutation({
@@ -178,28 +199,23 @@ export function Connections() {
       id: string;
       appName: string;
       remainingConnectionCount: number;
-      childConnectionCount: number;
+
     }) =>
-      toolsApi.archiveConnection(target.id, {
-        confirmComposioChildren: target.childConnectionCount > 0,
-      }),
-    onSuccess: (_connection, target) => {
+      toolsApi.archiveConnection(target.id),
+    onSuccess: (removed, target) => {
       queryClient.invalidateQueries({ queryKey: queryKeys.tools.connections(selectedCompanyId!) });
       queryClient.invalidateQueries({ queryKey: queryKeys.tools.applications(selectedCompanyId!) });
       queryClient.invalidateQueries({ queryKey: queryKeys.apps.attention(selectedCompanyId!) });
-      pushToast({
-        title: "Connection deleted",
-        body: target.remainingConnectionCount > 0
-          ? `${target.appName} still has ${target.remainingConnectionCount} active ${target.remainingConnectionCount === 1 ? "connection" : "connections"} available to agents.`
-          : `${target.appName} is no longer available to agents and its credentials are deleted. Connecting it again needs a new sign-in or key.`,
-        tone: "success",
-      });
+      const body = target.remainingConnectionCount > 0
+        ? `${target.appName} still has ${target.remainingConnectionCount} active ${target.remainingConnectionCount === 1 ? "connection" : "connections"} available to agents.`
+        : `${target.appName} is no longer available to agents and its credentials are deleted. Connecting it again needs a new sign-in or key.`;
+      pushToast(connectionRemovalToast({ title: "Connection deleted", body, providerAccess: removed?.removal?.providerAccess, signInRemoval: removed?.removal?.signInRemoval }));
       setConnectionToDelete(null);
     },
     onError: (error) =>
       pushToast({
         title: "Couldn't delete the connection",
-        body: error instanceof Error ? error.message : "Please try again.",
+        body: describeError(error).body,
         tone: "error",
       }),
   });
@@ -253,9 +269,7 @@ export function Connections() {
       const logoUrl = appDefinitionLogoUrl(resolvedGalleryEntry);
       const brandKey = appSourceSlug ?? application.name;
       const darkLogoUrl = appDefinitionDarkLogoUrl(resolvedGalleryEntry);
-      const agentAvailableConnectionCount = appConnections.filter(
-        (connection) => connection.status === "active" && connection.enabled,
-      ).length;
+      const agentAvailableConnectionCount = appConnections.filter(isConnectionAvailableToAgents).length;
       if (appConnections.length === 0) {
         return [{
           application,
@@ -274,7 +288,7 @@ export function Connections() {
       return appConnections.map((connection) => {
         const owner = connectionOwnerProfile(connection, userProfileById);
         const type = connectionTypeLabel(connection.credentialPolicy);
-        const displayName = type === "Company"
+        const displayName = type === "Organization"
           ? connectionNameForCredentialPolicy(
               humanizeConnectionDisplayName(connection),
               connection.credentialPolicy,
@@ -289,7 +303,7 @@ export function Connections() {
           remainingAgentAvailableConnectionCount: Math.max(
             0,
             agentAvailableConnectionCount -
-              (connection.status === "active" && connection.enabled ? 1 : 0),
+              (isConnectionAvailableToAgents(connection) ? 1 : 0),
           ),
           status: statusFor(application, [connection]),
           actionCount: actionCountByConnection.get(`app:${connection.id}`) ?? 0,
@@ -308,18 +322,21 @@ export function Connections() {
     return <div className="p-6 text-sm text-muted-foreground">Select an organization to manage apps.</div>;
   }
 
-  const loading = applicationsQuery.isLoading || connectionsQuery.isLoading || galleryQuery.isLoading;
+  const loading = applicationsQuery.isLoading || connectionsQuery.isLoading || galleryQuery.isLoading
+    || [applicationsView, connectionsView, galleryView].some((view) => view.kind === "reconnecting");
 
   return (
     <div className="max-w-5xl space-y-5">
-      {!connectorEnrollmentQuery.isLoading ? (
+      {authorization.fallback}
+      {!(connectorEnrollmentQuery.isLoading || connectorEnrollmentView.kind === "reconnecting") ? (
         <CloudConnectorEnrollmentBanner
           status={connectorEnrollmentQuery.data}
-          unavailable={connectorEnrollmentQuery.isError}
+          unavailable={connectorEnrollmentView.kind === "error"}
           busy={startConnectorEnrollment.isPending}
           onEnable={() => {
+            authorization.reserve();
             const verificationUrl = connectorEnrollmentQuery.data?.verificationUrl;
-            if (verificationUrl) window.location.assign(verificationUrl);
+            if (verificationUrl) void authorization.open(verificationUrl).catch(error => pushToast({ title: "Couldn’t open sign-in", body: error.message, tone: "error" }));
             else startConnectorEnrollment.mutate();
           }}
         />
@@ -361,18 +378,18 @@ export function Connections() {
             <button
               type="button"
               onClick={() => navigate("/apps/review")}
-              className="flex w-full items-center gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-left transition-colors hover:bg-amber-500/15"
+              className={`flex w-full items-center gap-3 rounded-xl border ${uiStyle("border-amber-500/40 bg-amber-500/10 px-4 py-3 text-left transition-colors hover:bg-amber-500/15", "border-warning/30 bg-warning-surface px-4 py-3 text-left transition-colors hover:bg-warning/15")}`}
             >
-              <ShieldQuestion className="h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <ShieldQuestion className={uiStyle("h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400", "h-5 w-5 shrink-0 text-warning")} />
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-semibold text-amber-900 dark:text-amber-100">
+                <div className={uiStyle("text-sm font-semibold text-amber-900 dark:text-amber-100", "text-sm font-semibold text-warning")}>
                   {reviewCount} {reviewCount === 1 ? "action is" : "actions are"} waiting for your OK
                 </div>
-                <div className="truncate text-xs text-amber-700 dark:text-amber-300">
+                <div className={uiStyle("truncate text-xs text-amber-700 dark:text-amber-300", "truncate text-xs text-warning")}>
                   Your agents paused to check with you before making a change.
                 </div>
               </div>
-              <span className="shrink-0 text-xs font-semibold text-amber-800 dark:text-amber-200">Review →</span>
+              <span className={uiStyle("shrink-0 text-xs font-semibold text-amber-800 dark:text-amber-200", "shrink-0 text-xs font-semibold text-warning")}>Review →</span>
             </button>
           )}
 
@@ -380,22 +397,22 @@ export function Connections() {
             <button
               type="button"
               onClick={() => setFilter("attention")}
-              className="flex w-full items-center gap-3 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-left transition-colors hover:bg-red-500/15"
+              className={`flex w-full items-center gap-3 rounded-xl border ${uiStyle("border-red-500/40 bg-red-500/10 px-4 py-3 text-left transition-colors hover:bg-red-500/15", "border-destructive/30 bg-danger-surface px-4 py-3 text-left transition-colors hover:bg-destructive/15")}`}
             >
-              <ShieldAlert className="h-5 w-5 shrink-0 text-red-600 dark:text-red-400" />
+              <ShieldAlert className={uiStyle("h-5 w-5 shrink-0 text-red-600 dark:text-red-400", "h-5 w-5 shrink-0 text-destructive")} />
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-semibold text-red-900 dark:text-red-100">
+                <div className={uiStyle("text-sm font-semibold text-red-900 dark:text-red-100", "text-sm font-semibold text-destructive")}>
                   {rowsNeedingAttention.length} {rowsNeedingAttention.length === 1 ? "connection needs" : "connections need"} attention
                 </div>
-                <div className="truncate text-xs text-red-700 dark:text-red-300">
+                <div className={uiStyle("truncate text-xs text-red-700 dark:text-red-300", "truncate text-xs text-destructive")}>
                   {floatSummary(rowsNeedingAttention)}
                 </div>
               </div>
-              <span className="shrink-0 text-xs font-semibold text-red-800 dark:text-red-200">Fix →</span>
+              <span className={uiStyle("shrink-0 text-xs font-semibold text-red-800 dark:text-red-200", "shrink-0 text-xs font-semibold text-destructive")}>Fix →</span>
             </button>
           )}
 
-          <div className="overflow-hidden rounded-lg border border-border">
+          <div className={cn("max-w-full overflow-x-auto rounded-lg border border-border", ANALYTICS_MASK_CLASS)}>
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-border bg-muted/40 text-left text-(length:--text-micro) font-semibold uppercase tracking-wide text-muted-foreground">
@@ -413,6 +430,7 @@ export function Connections() {
                   const { application, connection, status } = row;
                   const attention = rowNeedsAttention(row);
                   const hint =
+                    connection && isRetiredComposioConnection(connection) ? RETIRED_COMPOSIO_MESSAGE :
                     status.tone === "attention"
                       ? connection?.authKind === "oauth"
                         ? "Reconnect required — sign in again to restore access."
@@ -429,6 +447,7 @@ export function Connections() {
                     : `/apps/app/${application.id}/permissions`;
                   const actionLabel = !connection
                     ? "Connect"
+                    : connection && isRetiredComposioConnection(connection) ? "Review"
                     : status.tone === "attention"
                       ? "Reconnect"
                       : "Permissions";
@@ -438,7 +457,7 @@ export function Connections() {
                       onClick={() => navigate(appHref)}
                       className={cn(
                         "cursor-pointer border-b border-border transition-colors last:border-0 hover:bg-muted/30",
-                        attention && "bg-amber-500/[0.06]",
+                        attention && uiStyle("bg-amber-500/[0.06]", "bg-warning-surface"),
                       )}
                     >
                       <td className="px-4 py-3">
@@ -452,7 +471,7 @@ export function Connections() {
                           />
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-medium text-foreground">{row.displayName}</span>
+                              <span className={cn("font-medium text-foreground", ANALYTICS_MASK_CLASS)}>{row.displayName}</span>
                               <ConnectionProvenanceChip connection={row.connection} />
                             </div>
                             {hint && (
@@ -511,9 +530,8 @@ export function Connections() {
                                   id: connection.id,
                                   appName: application.name,
                                   remainingConnectionCount: row.remainingAgentAvailableConnectionCount,
-                                  childConnectionCount: connections.filter(
-                                    (candidate) => composioChildParentConnectionId(candidate) === connection.id,
-                                  ).length,
+                                  googleWorkspace: isGoogleWorkspaceConnectionConfig(connection.config, connection.transportConfig, application.metadata),
+
                                 });
                               }}
                             >
@@ -543,17 +561,16 @@ export function Connections() {
           if (!open && !deleteConnection.isPending) setConnectionToDelete(null);
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent className={ANALYTICS_MASK_CLASS}>
           <AlertDialogHeader>
             <AlertDialogTitle>
               Delete {connectionToDelete?.appName ?? "this"} connection?
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {connectionToDelete && connectionToDelete.childConnectionCount > 0
-                ? `This also removes ${connectionToDelete.childConnectionCount} connected ${connectionToDelete.childConnectionCount === 1 ? "service" : "services"} and takes agent access away immediately. The Composio key and child session credentials are deleted.`
-                : connectionToDelete && connectionToDelete.remainingConnectionCount > 0
+              {connectionToDelete && connectionToDelete.remainingConnectionCount > 0
                 ? `This connection's saved credentials are deleted and agents lose access through it immediately. Agents can still use ${connectionToDelete.appName} through ${connectionToDelete.remainingConnectionCount} other active ${connectionToDelete.remainingConnectionCount === 1 ? "connection" : "connections"}.`
                 : "The saved credentials are deleted and agents lose access immediately. Connecting it again later needs a new sign-in or key."}
+              {connectionToDelete?.googleWorkspace ? ` ${GOOGLE_CONTENT_DELETION_NOTICE}` : null}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -575,6 +592,8 @@ export function Connections() {
     </div>
   );
 }
+
+const CLOUD_RECHECK_INTERVAL_MS = 15_000;
 
 function CloudConnectorEnrollmentBanner({
   status,
@@ -600,11 +619,19 @@ function CloudConnectorEnrollmentBanner({
       </div>
     );
   }
-  if (unavailable) {
+  // Neither state can be fixed by enrolling: Cloud did not answer, or the
+  // managed settings are incomplete and only an administrator can finish them.
+  if (unavailable || status?.status === "unreachable" || status?.status === "misconfigured") {
     return (
       <div className="flex items-center gap-3 rounded-lg border border-border bg-card px-4 py-3">
         <Cloud className="h-5 w-5 text-muted-foreground" />
-        <div className="text-sm text-muted-foreground">Paperclip Cloud enrollment status is unavailable.</div>
+        <div className="text-sm text-muted-foreground">
+          {status?.status === "unreachable"
+            ? "Paperclip couldn’t reach Paperclip Cloud. Managed sign-in will be checked again shortly."
+            : status?.status === "misconfigured"
+            ? "Paperclip Cloud settings on this instance are incomplete. Ask your instance administrator to finish them."
+            : "Paperclip Cloud enrollment status is unavailable."}
+        </div>
       </div>
     );
   }
@@ -650,7 +677,7 @@ function FilterChip({
         disabled && "cursor-not-allowed opacity-50",
         active
           ? tone === "danger"
-            ? "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300"
+            ? uiStyle("border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300", "border-destructive/30 bg-danger-surface text-destructive")
             : "border-foreground/30 bg-foreground/[0.06] text-foreground"
           : "border-border bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground",
       )}
